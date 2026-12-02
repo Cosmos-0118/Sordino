@@ -178,7 +178,7 @@ fn selftest(args: &[String]) -> anyhow::Result<()> {
     for t in 1..=secs {
         std::thread::sleep(Duration::from_secs(1));
         let (under, over) = pipe.ring_stats();
-        println!("t={t} peak={:.4} under={under} over={over} error={}", pipe.take_peak(), pipe.error().unwrap_or_else(|| "-".into()));
+        println!("t={t} peak={:.4} under={under} over={over} fill={:.0}ms error={}", pipe.take_peak(), pipe.ring_fill_ms(), pipe.error().unwrap_or_else(|| "-".into()));
     }
     pipe.stop();
     Ok(())

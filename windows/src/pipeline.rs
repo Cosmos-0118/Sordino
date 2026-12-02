@@ -123,6 +123,11 @@ impl Pipeline {
     }
 
     /// (underruns, overflows) of the capture->render ring buffer.
+    /// Smoothed audio queued between capture and the virtual mic, in ms (the buffer's latency).
+    pub fn ring_fill_ms(&self) -> f32 {
+        self.shared.ring.fill_ms()
+    }
+
     pub fn ring_stats(&self) -> (u64, u64) {
         self.shared.ring.stats()
     }
@@ -184,9 +189,14 @@ struct ProAudioGuard(Option<windows::Win32::Foundation::HANDLE>);
 impl ProAudioGuard {
     fn enter() -> Self {
         use windows::core::w;
-        use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+        use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority, AVRT_PRIORITY_HIGH};
         let mut idx = 0u32;
         let h = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut idx) }.ok();
+        if let Some(h) = h {
+            // The task class alone leaves the thread at normal priority within it; a game's worker
+            // threads then still win the CPU and the audio threads fall behind.
+            let _ = unsafe { AvSetMmThreadPriority(h, AVRT_PRIORITY_HIGH) };
+        }
         Self(h)
     }
 }
@@ -455,6 +465,7 @@ fn capture_thread(shared: Arc<Shared>, input: Option<String>, params: Arc<Params
 fn file_source_thread(shared: Arc<Shared>, samples: Arc<Vec<f32>>, params: Arc<Params>, engine: dsp::Engine, ready: mpsc::Sender<Result<(), String>>) {
     enable_ftz_daz();
     let mut chain = Chain::with_engine(params, 90.0, engine);
+    let _mmcss = ProAudioGuard::enter(); // same scheduling as the real capture thread
     let _ = ready.send(Ok(()));
     let mut out = Vec::new();
     let chunk = dsp::FRAME;
