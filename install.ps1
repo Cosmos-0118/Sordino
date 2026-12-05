@@ -8,7 +8,8 @@
 #   2. Downloads the latest Sordino release (or builds from source with SORDINO_FROM_SOURCE=1).
 #   3. Lets you choose which DPDFNet voice models to download (checked against SHA-256) into
 #      %LOCALAPPDATA%\Sordino\models. Set SORDINO_MODELS=dpdfnet8,dpdfnet2 | all | none to skip the prompt.
-#   4. Installs Sordino into %LOCALAPPDATA%\Sordino, adds a Start Menu shortcut and starts it.
+#   4. Closes any running copy, installs Sordino into %LOCALAPPDATA%\Sordino, adds a Start Menu shortcut and starts it.
+#      An older install under the pre-rename name (ClearVox) is closed, its settings and models are kept, and the rest is removed.
 #
 # Windows asks for administrator approval once, only for the audio driver.
 
@@ -19,6 +20,13 @@ $ProgressPreference = 'SilentlyContinue'
 $Repo = if ($env:SORDINO_REPO) { $env:SORDINO_REPO } else { 'Cosmos-0118/Sordino' }
 $InstallDir = Join-Path $env:LOCALAPPDATA 'Sordino'
 $StartMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Sordino.lnk'
+$SettingsDir = Join-Path $env:APPDATA 'Sordino'
+$RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+# The app was called ClearVox before it was renamed. Process names to close (current first), and the old locations to migrate and remove.
+$AppNames = @('sordino', 'clearvox')
+$LegacyInstallDir = Join-Path $env:LOCALAPPDATA 'ClearVox'
+$LegacySettingsDir = Join-Path $env:APPDATA 'ClearVox'
+$LegacyStartMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\ClearVox.lnk'
 
 $CableUrl = 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip'
 $CableSha256 = 'BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90'
@@ -39,19 +47,27 @@ function Get-ExpectedSha256($url) {
     return (([string]$c).TrimStart([char]0xFEFF) -split '\s+' | Where-Object { $_ } | Select-Object -First 1).Trim().ToUpper()
 }
 
-# Stops every running Sordino (the tray app has no window to close, so it is ended) and waits until
-# the process is really gone so its exe is no longer locked. Returns $false if one refuses to exit.
+function Get-AppProcesses { @(Get-Process -Name $AppNames -ErrorAction SilentlyContinue) }
+# Stops every running Sordino or old ClearVox (the tray app has no window to close, so it is ended) and waits
+# until the processes are really gone so their exe is no longer locked. Returns $false if one refuses to exit.
 function Stop-Sordino {
-    if (-not (Get-Process sordino -ErrorAction SilentlyContinue)) { return $true }
+    if ((Get-AppProcesses).Count -eq 0) { return $true }
     Write-Host 'Closing the running Sordino ...'
     for ($i = 0; $i -lt 3; $i++) {
-        Get-Process sordino -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-AppProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
         for ($j = 0; $j -lt 25; $j++) {
-            if (-not (Get-Process sordino -ErrorAction SilentlyContinue)) { return $true }
+            if ((Get-AppProcesses).Count -eq 0) { return $true }
             Start-Sleep -Milliseconds 200
         }
+        # Stop-Process can miss a process or its helpers; taskkill /T takes the whole tree.
+        foreach ($n in $AppNames) { try { & taskkill.exe /F /T /IM "$n.exe" 2>&1 | Out-Null } catch { } }
     }
-    return -not (Get-Process sordino -ErrorAction SilentlyContinue)
+    return ((Get-AppProcesses).Count -eq 0)
+}
+# True while any trace of the pre-rename ClearVox install exists.
+function Test-Legacy {
+    return ((Test-Path $LegacyInstallDir) -or (Test-Path $LegacySettingsDir) -or (Test-Path $LegacyStartMenu) -or
+        [bool](Get-ItemProperty -Path $RunKey -Name 'ClearVox' -ErrorAction SilentlyContinue))
 }
 # Deletes a path, retrying while antivirus or a dying process still holds it. Returns $true when it is gone.
 function Remove-Retry($path) {
@@ -144,6 +160,13 @@ try {
     )
     $ModelDir = Join-Path $InstallDir 'models'
     $modelsBase = "https://github.com/$Repo/releases/download/$ModelsTag"
+    # An older ClearVox install already has the models: reuse them instead of downloading again.
+    $legacyModels = Join-Path $LegacyInstallDir 'models'
+    if (Test-Path $legacyModels) {
+        New-Item -ItemType Directory -Force $ModelDir | Out-Null
+        Get-ChildItem $legacyModels -Filter *.onnx -ErrorAction SilentlyContinue |
+            Where-Object { -not (Test-Path (Join-Path $ModelDir $_.Name)) } | Copy-Item -Destination $ModelDir -Force
+    }
     $have = @($Catalog | Where-Object { Test-Path (Join-Path $ModelDir $_.File) } | ForEach-Object { $_.Id })
 
     # Selection: SORDINO_MODELS="dpdfnet8,dpdfnet2" | "all" | "none" skips the prompt (for scripts/CI).
@@ -202,15 +225,36 @@ try {
     if (-not (Stop-Sordino)) { Die 'The running Sordino would not close. Quit it from the tray icon (right-click > Quit) and run the installer again.' }
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
     $installedExe = Join-Path $InstallDir 'sordino.exe'
-    # Remove the previous version completely. If it was killed while the virtual mic was the Windows
-    # default, hand the default back to the real microphone first (a no-op otherwise).
+    # An install from before the rename: carry the settings over first (they remember the real microphone).
+    $hadLegacy = Test-Legacy
+    if ($hadLegacy) {
+        Write-Host 'Found an older ClearVox install; moving it over to Sordino ...'
+        $oldSettings = Join-Path $LegacySettingsDir 'settings.json'
+        $newSettings = Join-Path $SettingsDir 'settings.json'
+        if ((Test-Path $oldSettings) -and -not (Test-Path $newSettings)) {
+            New-Item -ItemType Directory -Force $SettingsDir | Out-Null
+            Copy-Item $oldSettings $newSettings -Force
+        }
+    }
+    # If the old app was killed while the virtual mic was the Windows default, hand the default back to the
+    # real microphone first (a no-op otherwise). The new build does it, so it also works for an old install.
+    try { & $localExe --restore-default 2>&1 | Out-Null } catch { }
+    # Remove the previous version completely.
     if (Test-Path $installedExe) {
-        try { & $installedExe --restore-default 2>&1 | Out-Null } catch { }
         if (-not (Remove-Retry $installedExe)) { Die "Couldn't remove the old $installedExe (locked by another program). Close it, or restart Windows, then run the installer again." }
         Ok 'Previous version removed.'
     }
     # Leftovers of earlier layouts (anything but the exe and the models folder is ours to replace).
     Get-ChildItem $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'models' } | ForEach-Object { [void](Remove-Retry $_.FullName) }
+    # Every trace of ClearVox: shortcut, start-at-login entry, install folder and settings.
+    if ($hadLegacy) {
+        Remove-Item $LegacyStartMenu -Force -ErrorAction SilentlyContinue
+        Remove-ItemProperty -Path $RunKey -Name 'ClearVox' -ErrorAction SilentlyContinue
+        foreach ($d in @($LegacyInstallDir, $LegacySettingsDir)) {
+            if (-not (Remove-Retry $d)) { Warn "Couldn't remove the old $d (a file is locked). Delete it by hand after a restart." }
+        }
+        if (-not (Test-Legacy)) { Ok 'Old ClearVox install removed.' }
+    }
     Copy-Item $localExe $installedExe -Force
     if ((Get-FileHash $localExe -Algorithm SHA256).Hash -ne (Get-FileHash $installedExe -Algorithm SHA256).Hash) { Die 'The installed sordino.exe does not match the download.' }
     $newModels = @(Get-ChildItem $stageModels -Filter *.onnx -ErrorAction SilentlyContinue)
@@ -230,6 +274,8 @@ try {
     Ok 'Start Menu shortcut created.'
 
     Start-Process $installedExe
+    Start-Sleep -Seconds 3
+    if (Get-Process sordino -ErrorAction SilentlyContinue) { Ok 'Sordino is running.' } else { Warn 'Sordino did not stay running. Start it from the Start Menu.' }
     Write-Host ''
     Write-Host 'Sordino is running in the system tray (bottom-right, maybe under the ^ arrow).' -ForegroundColor Green
     Write-Host 'In Discord / WhatsApp / Zoom, choose "CABLE Output (VB-Audio Virtual Cable)" as the microphone.'
