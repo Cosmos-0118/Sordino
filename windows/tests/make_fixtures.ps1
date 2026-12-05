@@ -1,3 +1,4 @@
+# Noise sources use a fixed seed so every run (and CI) sees identical audio.
 # Builds the test audio used by `cargo test` (tests/denoise.rs) into windows/target/fixtures.
 # The test mixes each noise into clean.wav at a fixed SNR itself:
 #   clean.wav        speech (Windows TTS) with natural pauses, 2 s of silence before and after
@@ -28,13 +29,13 @@ $dur = [double](& ffprobe -v error -show_entries format=duration -of csv=p=0 (Jo
 function Make-Noise($name, $filter) {
     & ffmpeg -y -loglevel error -f lavfi -i $filter -t $dur -ar 48000 -ac 1 -c:a pcm_s16le (Join-Path $Out "noise_$name.wav")
 }
-Make-Noise 'pink'  "anoisesrc=color=pink:amplitude=0.5:sample_rate=48000"
-Make-Noise 'white' "anoisesrc=color=white:amplitude=0.3:sample_rate=48000"
+Make-Noise 'pink'  "anoisesrc=color=pink:amplitude=0.5:sample_rate=48000:seed=1"
+Make-Noise 'white' "anoisesrc=color=white:amplitude=0.3:sample_rate=48000:seed=1"
 # Fan-like: low-passed brown noise plus a 120 Hz motor hum.
-Make-Noise 'fan'   "anoisesrc=color=brown:amplitude=0.6:sample_rate=48000,lowpass=f=900[a];sine=f=120:sample_rate=48000,volume=0.15[b];[a][b]amix=inputs=2:normalize=0"
+Make-Noise 'fan'   "anoisesrc=color=brown:amplitude=0.6:sample_rate=48000:seed=1,lowpass=f=900[a];sine=f=120:sample_rate=48000,volume=0.15[b];[a][b]amix=inputs=2:normalize=0"
 # Mains hum 50 Hz + harmonics.
 Make-Noise 'hum'   "sine=f=50:sample_rate=48000,volume=0.25[a];sine=f=150:sample_rate=48000,volume=0.12[b];sine=f=250:sample_rate=48000,volume=0.06[c];[a][b][c]amix=inputs=3:normalize=0"
 # Keyboard-like clicks: short bursts of filtered noise at ~6 per second.
-Make-Noise 'clicks' "anoisesrc=color=white:amplitude=0.9:sample_rate=48000,highpass=f=1500,volume='if(lt(mod(t,0.17),0.012),1,0)':eval=frame"
+Make-Noise 'clicks' "anoisesrc=color=white:amplitude=0.9:sample_rate=48000:seed=1,highpass=f=1500,volume='if(lt(mod(t,0.17),0.012),1,0)':eval=frame"
 
 Write-Host "Fixtures written to $Out"
