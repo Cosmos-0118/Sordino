@@ -1,30 +1,40 @@
-//! Mono float ring buffer bridging the capture clock to the render clock.
+//! Mono float ring buffer bridging the DSP clock to the render clock.
 //!
-//! The two clocks never agree exactly, and the capture side also stalls now and then (a game
-//! hogging the CPU, a USB hiccup) and then delivers a burst of audio at once. A plain FIFO turns
-//! every such burst into latency that never goes away, and "fixes" long-term drift by cutting
-//! audio (clicks) or inserting silence (dropouts). Instead the read side is a servo: it measures
-//! the smoothed fill level and plays back a hair faster or slower (at most 2 %, cubic-interpolated)
-//! so the latency always glides back to [`TARGET_MS`] without a single audible discontinuity.
-//! Hard cuts remain only as a last resort for stalls longer than [`MAX_FILL_MS`], and an underrun
-//! fades out and back in rather than clicking.
+//! The two clocks never agree exactly, and the DSP side also stalls now and then (a game hogging
+//! the CPU, a USB hiccup) and then delivers a burst of audio at once. A plain FIFO turns every such
+//! burst into latency that never goes away, and "fixes" long-term drift by cutting audio (clicks)
+//! or inserting silence (dropouts). Instead the read side is a servo: it measures the smoothed fill
+//! level and plays back a hair faster or slower (at most 0.3 %, cubic-interpolated) so the latency
+//! glides back to [`TARGET_MS`] without a single audible discontinuity.
+//!
+//! Two extra mechanisms keep latency from piling up over days of uptime:
+//! * while only digital silence is queued (the gate is closed) the read position is re-centred
+//!   instantly, which is inaudible and removes any accumulated burst latency between sentences;
+//! * hard cuts remain only as a last resort for stalls longer than [`MAX_FILL_MS`], and an
+//!   underrun fades out and back in rather than clicking.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::time::Instant;
 
-/// Latency the servo steers the buffer towards.
-const TARGET_MS: f64 = 30.0;
+/// Latency the servo steers the buffer towards. Leaves headroom for WASAPI render wake-ups that ask
+/// for 20-30 ms (960..1440 frames) at once.
+const TARGET_MS: f64 = 35.0;
 /// After an underrun, playback resumes once this much audio is queued (the servo refills the rest).
-const REPRIME_MS: f64 = 15.0;
+const REPRIME_MS: f64 = 25.0;
 /// Beyond this much queued audio (a real stall) the oldest audio is dropped outright.
-const MAX_FILL_MS: f64 = 200.0;
-/// Largest playback-rate correction (2 % is about a third of a semitone, and only while recovering).
-const MAX_TRIM: f64 = 0.02;
+const MAX_FILL_MS: f64 = 120.0;
+/// Largest playback-rate correction: 0.3 % is imperceptible (about 0.05 semitone) yet still absorbs
+/// +-3000 ppm of clock drift, thirty times a normal quartz tolerance.
+const MAX_TRIM: f64 = 0.003;
 /// Seconds over which the servo removes a fill error (smaller = more aggressive).
-const SERVO_SECS: f64 = 1.0;
+const SERVO_SECS: f64 = 2.5;
 /// Smoothing of the measured fill level, per `read` call (about 0.5 s at 10 ms blocks).
 const FILL_ALPHA: f64 = 0.02;
 /// Fade length (samples, 2 ms at 48 kHz) used when playback stops or restarts.
 const FADE: usize = 96;
+/// A silent re-centre only happens when the fill is off target by more than this (5 ms at 48 kHz).
+const RECENTER_SLACK: f64 = 240.0;
 
 struct Inner {
     buf: Vec<f32>,
@@ -37,8 +47,8 @@ struct Inner {
     /// Ramp the next output block in (after priming or a drop).
     fade_in: bool,
     fill_avg: f64,
-    underruns: u64,
-    overflows: u64,
+    /// Number of consecutive exact-zero samples at the write head.
+    silent_run: usize,
 }
 
 pub struct RingBuffer {
@@ -47,6 +57,12 @@ pub struct RingBuffer {
     target: f64,
     reprime: f64,
     max_fill: f64,
+    epoch: Instant,
+    last_write_ms: AtomicU64,
+    last_read_ms: AtomicU64,
+    underruns: AtomicU64,
+    overflows: AtomicU64,
+    recenters: AtomicU64,
 }
 
 impl RingBuffer {
@@ -62,17 +78,35 @@ impl RingBuffer {
                 ever_primed: false,
                 fade_in: false,
                 fill_avg: 0.0,
-                underruns: 0,
-                overflows: 0,
+                silent_run: 0,
             }),
             sr,
             target: sr * TARGET_MS / 1000.0,
             reprime: sr * REPRIME_MS / 1000.0,
             max_fill: sr * MAX_FILL_MS / 1000.0,
+            epoch: Instant::now(),
+            last_write_ms: AtomicU64::new(0),
+            last_read_ms: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
+            overflows: AtomicU64::new(0),
+            recenters: AtomicU64::new(0),
         }
     }
 
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Appends audio; digital silence is detected by scanning the block.
     pub fn write(&self, data: &[f32]) {
+        let silent = data.iter().all(|&s| s == 0.0);
+        self.write_with_silence(data, silent);
+    }
+
+    /// Appends audio. `is_silent` must only be true when every sample of `data` is exactly `0.0`
+    /// (e.g. the gate is fully closed); it lets the buffer re-centre its latency without a click.
+    pub fn write_with_silence(&self, data: &[f32], is_silent: bool) {
+        self.last_write_ms.store(self.now_ms(), Relaxed);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let cap = g.buf.len();
         // A single write bigger than the buffer would wrap over itself; keep only its tail.
@@ -82,16 +116,34 @@ impl RingBuffer {
             g.buf[(w + i) % cap] = *s;
         }
         g.w += data.len();
-        if g.w as f64 - g.pos > self.max_fill {
+        g.silent_run = if is_silent { g.silent_run.saturating_add(data.len()) } else { 0 };
+
+        let fill = g.w as f64 - g.pos;
+        if fill > self.max_fill {
             // A stall long enough that catching up by rate trimming would take seconds: skip ahead.
+            // The smoothed fill must follow, otherwise it keeps pinning the servo at full trim and
+            // the cushion starves into a secondary underrun.
             g.pos = g.w as f64 - self.target;
-            g.overflows += 1;
+            g.fill_avg = self.target;
             g.fade_in = true;
+            self.overflows.fetch_add(1, Relaxed);
+        } else if g.primed && is_silent && (fill - self.target).abs() > RECENTER_SLACK {
+            // Only zeros are queued (and the region we jump over is zeros too), so moving the read
+            // position is inaudible: no click, no pitch change. Needs every sample between the new
+            // and old position, plus the interpolator's lookahead, to be silent.
+            let lo = (g.w as f64 - self.target).min(g.pos);
+            let span = g.w as f64 - lo + 4.0;
+            if g.silent_run as f64 >= span {
+                g.pos = g.w as f64 - self.target;
+                g.fill_avg = self.target;
+                self.recenters.fetch_add(1, Relaxed);
+            }
         }
     }
 
     /// Fills `out`. Silence while priming; a faded edge around any underrun.
     pub fn read(&self, out: &mut [f32]) {
+        self.last_read_ms.store(self.now_ms(), Relaxed);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let g = &mut *g;
         let n = out.len();
@@ -132,7 +184,7 @@ impl RingBuffer {
         }
 
         if produced < n {
-            g.underruns += 1;
+            self.underruns.fetch_add(1, Relaxed);
             g.primed = false;
             let m = produced.min(FADE);
             for k in 0..m {
@@ -150,8 +202,22 @@ impl RingBuffer {
 
     /// (underruns, overflows) since creation, for diagnostics.
     pub fn stats(&self) -> (u64, u64) {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (g.underruns, g.overflows)
+        (self.underruns.load(Relaxed), self.overflows.load(Relaxed))
+    }
+
+    /// Number of silent latency re-centres since creation.
+    pub fn recenters(&self) -> u64 {
+        self.recenters.load(Relaxed)
+    }
+
+    /// Milliseconds since audio was last written (or since creation if never).
+    pub fn write_age_ms(&self) -> u64 {
+        self.now_ms().saturating_sub(self.last_write_ms.load(Relaxed))
+    }
+
+    /// Milliseconds since the render side last asked for audio (or since creation if never).
+    pub fn read_age_ms(&self) -> u64 {
+        self.now_ms().saturating_sub(self.last_read_ms.load(Relaxed))
     }
 
     /// Smoothed amount of queued audio in milliseconds (the buffer's share of the mic latency).
@@ -184,7 +250,7 @@ mod tests {
         let mut out = [1.0f32; 100];
         rb.read(&mut out);
         assert!(out.iter().all(|&s| s == 0.0));
-        rb.write(&vec![0.5; 2000]); // above the 30 ms (1440) cushion
+        rb.write(&vec![0.5; 2000]); // above the 35 ms (1680) cushion
         rb.read(&mut out);
         assert!(out[FADE - 1..].iter().all(|&s| (s - 0.5).abs() < 1e-6), "audio altered");
         assert!(out[0].abs() < 0.05, "no fade-in");
@@ -193,11 +259,26 @@ mod tests {
     #[test]
     fn long_stall_drops_old_audio() {
         let rb = RingBuffer::new(48_000);
-        rb.write(&vec![0.1; 20_000]); // above 200 ms (9600)
+        rb.write(&vec![0.1; 20_000]); // above 120 ms (5760)
         assert_eq!(rb.stats().1, 1);
         let mut out = [0.0f32; 200];
         rb.read(&mut out);
         assert!(out[FADE..].iter().all(|&s| (s - 0.1).abs() < 1e-6));
+    }
+
+    #[test]
+    fn overflow_resets_fill_average_without_a_follow_up_underrun() {
+        let rb = RingBuffer::new(48_000);
+        run(&rb, 20, 0, 0); // primed and steady
+        rb.write(&vec![0.25; 10_000]); // burst far above MAX_FILL_MS
+        assert_eq!(rb.stats().1, 1);
+        let mut out = vec![0.0f32; BLOCK];
+        rb.read(&mut out);
+        let ms = rb.fill_ms();
+        assert!((ms - TARGET_MS as f32).abs() < 2.0, "fill_avg not reset after the overflow: {ms} ms");
+        run(&rb, 500, 0, 0);
+        assert_eq!(rb.stats(), (0, 1), "starved into an underrun after the overflow");
+        assert!((rb.fill_ms() - TARGET_MS as f32).abs() < 5.0, "fill {}", rb.fill_ms());
     }
 
     #[test]
@@ -212,7 +293,7 @@ mod tests {
         assert!(out[2400..].iter().all(|&s| s == 0.0));
         assert!(out[1000..1300].iter().all(|&s| s.abs() > 0.0), "audio should play up to the end of the data");
         let before = rb.stats().0;
-        rb.write(&vec![0.3; 1000]); // refills past the re-prime level
+        rb.write(&vec![0.3; 1500]); // refills past the re-prime level (25 ms = 1200)
         let mut o = [0.0f32; 480];
         rb.read(&mut o);
         assert!(o[FADE..].iter().all(|&s| (s - 0.3).abs() < 1e-6), "did not resume");
@@ -245,27 +326,104 @@ mod tests {
     }
 
     #[test]
+    fn tracks_the_maximum_correctable_drift() {
+        // +-2500 ppm (6 samples per 5 blocks of 480) is inside MAX_TRIM = 3000 ppm.
+        for extra in [6, -6] {
+            let rb = RingBuffer::new(48_000);
+            run(&rb, 30_000, 5, extra);
+            assert_eq!(rb.stats(), (0, 0), "glitches at extra={extra}");
+            assert!((rb.fill_ms() - TARGET_MS as f32).abs() < 9.0, "fill {} at extra={extra}", rb.fill_ms());
+        }
+    }
+
+    #[test]
     fn backlog_after_a_stall_drains_instead_of_sticking() {
         let rb = RingBuffer::new(48_000);
         run(&rb, 20, 0, 0);
-        rb.write(&vec![0.25; 4800]); // capture was stalled for 100 ms, then delivered it all
+        rb.write(&vec![0.25; 2400]); // capture was stalled for 50 ms, then delivered it all
         run(&rb, 100, 0, 0); // the smoothed fill level takes about a second to follow
         assert!(rb.fill_ms() > 60.0, "backlog not visible: {}", rb.fill_ms());
-        run(&rb, 1500, 0, 0); // 15 s
+        run(&rb, 4000, 0, 0); // 40 s at <= 0.3 % trim
         assert_eq!(rb.stats(), (0, 0));
         assert!((rb.fill_ms() - TARGET_MS as f32).abs() < 5.0, "latency stuck at {} ms", rb.fill_ms());
     }
 
     #[test]
+    fn silence_gap_recenters_instantly_and_silently() {
+        let rb = RingBuffer::new(48_000);
+        run(&rb, 20, 0, 0);
+        rb.write(&vec![0.25; 3000]); // burst: ~100 ms queued
+        let mut out = vec![0.0f32; BLOCK];
+        // Speech ends: the gate closes and only exact zeros follow.
+        let mut worst_after_silence = 0.0f32;
+        let mut played = Vec::new();
+        for _ in 0..40 {
+            rb.write_with_silence(&vec![0.0; BLOCK], true);
+            rb.read(&mut out);
+            played.extend_from_slice(&out);
+        }
+        // The backlog of 0.25 plays out first (~100 ms), then zeros; the re-centre must have fired
+        // once the unread region was pure silence.
+        assert!(rb.recenters() >= 1, "no silent re-centre happened");
+        assert!((rb.fill_ms() - TARGET_MS as f32).abs() < 1.0, "fill {} after recentre", rb.fill_ms());
+        assert_eq!(rb.stats(), (0, 0));
+        for w in played.windows(2) {
+            worst_after_silence = worst_after_silence.max((w[1] - w[0]).abs());
+        }
+        // Only the audio->silence edge of the original burst may step, never more than the signal.
+        assert!(worst_after_silence <= 0.25 + 1e-6, "click of {worst_after_silence}");
+    }
+
+    #[test]
+    fn recentre_never_jumps_over_audible_audio() {
+        let rb = RingBuffer::new(48_000);
+        run(&rb, 20, 0, 0);
+        rb.write(&vec![0.25; 3000]); // ~100 ms of audible backlog
+        let before = rb.recenters();
+        rb.write_with_silence(&vec![0.0; 100], true); // too little silence to cover the jump
+        assert_eq!(rb.recenters(), before, "skipped over audible samples");
+    }
+
+    #[test]
+    fn serves_large_render_reads() {
+        for n in [960usize, 1440] {
+            let rb = RingBuffer::new(48_000);
+            let mut out = vec![0.0f32; n];
+            for i in 0..2000 {
+                // Capture delivers 10 ms at a time; render wakes up for 20-30 ms.
+                for _ in 0..(n / BLOCK) {
+                    rb.write(&vec![0.25; BLOCK]);
+                }
+                rb.read(&mut out);
+                if i > 5 {
+                    assert!(out[FADE..].iter().all(|&s| (s - 0.25).abs() < 1e-3), "gap in block {i} (n={n})");
+                }
+            }
+            assert_eq!(rb.stats(), (0, 0), "n={n}");
+        }
+    }
+
+    #[test]
+    fn liveness_counters_advance() {
+        let rb = RingBuffer::new(48_000);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(rb.write_age_ms() >= 25 && rb.read_age_ms() >= 25);
+        rb.write(&[0.1; 10]);
+        let mut o = [0.0f32; 4];
+        rb.read(&mut o);
+        assert!(rb.write_age_ms() < 25 && rb.read_age_ms() < 25);
+    }
+
+    #[test]
     fn rate_correction_is_click_free() {
-        // A 440 Hz tone while the servo drains a 120 ms backlog and then tracks drift: the largest
+        // A 440 Hz tone while the servo drains a 20 ms backlog and then tracks drift: the largest
         // sample-to-sample step must stay close to the tone's own slope (a cut would be ~10x that).
         let rb = RingBuffer::new(48_000);
         let mut phase = 0usize;
         let mut tone = |n: usize| -> Vec<f32> {
             (0..n)
                 .map(|_| {
-                    let s = 0.5 * (std::f32::consts::TAU * 440.0 * phase as f32 / 48_000.0).sin();
+                    let s = 0.5 * (std::f32::consts::TAU * 440.0 / 48_000.0 * phase as f32).sin();
                     phase += 1;
                     s
                 })
@@ -274,7 +432,7 @@ mod tests {
         rb.write(&tone(1920));
         let mut out = vec![0.0f32; BLOCK];
         rb.read(&mut out);
-        rb.write(&tone(5760)); // 120 ms burst on top
+        rb.write(&tone(960)); // 20 ms burst on top
         let mut all = Vec::new();
         for i in 0..1500 {
             rb.write(&tone(if i % 20 == 0 { BLOCK + 1 } else { BLOCK }));

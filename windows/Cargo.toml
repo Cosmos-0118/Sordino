@@ -18,6 +18,7 @@ log = "0.4"
 windows-core = "0.62"
 tract-onnx = "0.23"
 realfft = "3"
+mimalloc = { version = "0.1", default-features = false }
 
 [features]
 # Compile the DPDFNet models into the exe (about 45 MB). Off by default: the installer downloads
@@ -38,6 +39,7 @@ features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_System_Threading",
   "Win32_System_Console",
+  "Win32_System_Power",
 ]
 
 [profile.release]

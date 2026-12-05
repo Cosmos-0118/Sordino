@@ -3,15 +3,17 @@
 use crate::devices::{self, AudioDevice};
 use crate::dsp::{self, Params};
 use crate::pipeline::{Config, Pipeline};
+use crate::power::{self, PowerEvent};
 use crate::{defaultmic, icon, settings};
 use settings::Settings;
-use std::sync::atomic::Ordering::Relaxed;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering::{AcqRel, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use wasapi::DeviceEventCallbacks;
 
 const CABLE_URL: &str = "https://vb-audio.com/Cable/";
@@ -22,6 +24,133 @@ enum UserEvent {
     Tick,
     DevicesChanged,
     DefaultChanged,
+    PowerSuspend,
+    PowerResume,
+}
+
+/// The nine tray icons, rendered once: `Shell_NotifyIconW` is then the only per-update cost.
+struct Icons {
+    off: Icon,
+    error: Icon,
+    /// Mic capsule fill levels 0..=6.
+    active: [Icon; 7],
+}
+
+impl Icons {
+    fn new() -> Self {
+        Self {
+            off: icon::render(false, false, 0.0),
+            error: icon::render(true, true, 0.0),
+            active: std::array::from_fn(|l| icon::render(true, false, l as f32 / 6.0)),
+        }
+    }
+
+    fn get(&self, (on, err, lvl): (bool, bool, u8)) -> Icon {
+        if err {
+            self.error.clone()
+        } else if on {
+            self.active[(lvl as usize).min(6)].clone()
+        } else {
+            self.off.clone()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- pipeline watchdog
+
+/// How long after a pipeline starts delivering audio before the watchdog judges it.
+const WD_SETTLE: Duration = Duration::from_secs(4);
+/// No progress from the microphone, DSP or virtual mic for this long means a stalled stream.
+const WD_STALL: Duration = Duration::from_millis(2500);
+/// Glitch bursts are counted over this sliding window...
+const WD_WINDOW: Duration = Duration::from_secs(10);
+/// ...and this many (underruns + overflows + discontinuities + dropped audio) trigger a rebuild...
+const WD_GLITCHES: u64 = 6;
+/// ...at most this often, so a persistently bad system doesn't thrash its devices.
+const WD_COOLDOWN: Duration = Duration::from_secs(60);
+/// A pipeline this old that has also been silent for [`HYGIENE_SILENCE`] is rebuilt once, flushing
+/// VB-CABLE's internal buffer slip and the audio service's session state while nobody is talking.
+const HYGIENE_UPTIME: Duration = Duration::from_secs(2 * 60 * 60);
+const HYGIENE_SILENCE: Duration = Duration::from_secs(20);
+/// Minimum spacing of level-only tray icon updates (state changes are immediate).
+const METER_MIN_INTERVAL: Duration = Duration::from_millis(250);
+/// After wake from sleep, USB mics and VB-CABLE need a moment before streams can be reopened.
+const RESUME_GRACE: Duration = Duration::from_millis(2000);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reason {
+    /// A stream stopped making progress: the named part.
+    Stalled(&'static str),
+    Glitches,
+    /// Silent preventive refresh; must not touch the Windows default device.
+    Hygiene,
+}
+
+/// Point-in-time health of the running pipeline.
+struct Snapshot {
+    uptime: Duration,
+    flowing: bool,
+    capture_age: Duration,
+    render_age: Duration,
+    dsp_age: Duration,
+    glitches: u64,
+    silent_for: Duration,
+}
+
+impl Snapshot {
+    fn of(p: &Pipeline) -> Self {
+        Self {
+            uptime: p.uptime(),
+            flowing: p.is_flowing(),
+            capture_age: p.last_capture_age(),
+            render_age: p.last_render_age(),
+            dsp_age: p.last_dsp_age(),
+            glitches: p.glitch_count(),
+            silent_for: p.silent_for(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Watchdog {
+    window: VecDeque<(Instant, u64)>,
+    last_rebuild: Option<Instant>,
+}
+
+impl Watchdog {
+    /// Forgets history; called whenever a new pipeline starts.
+    fn reset(&mut self) {
+        self.window.clear();
+    }
+
+    fn rebuilt(&mut self, now: Instant) {
+        self.last_rebuild = Some(now);
+        self.reset();
+    }
+
+    fn check(&mut self, now: Instant, s: &Snapshot) -> Option<Reason> {
+        if !s.flowing || s.uptime < WD_SETTLE {
+            return None;
+        }
+        for (age, what) in [(s.capture_age, "microphone"), (s.render_age, "virtual mic"), (s.dsp_age, "voice engine")] {
+            if age > WD_STALL {
+                return Some(Reason::Stalled(what));
+            }
+        }
+        self.window.push_back((now, s.glitches));
+        while self.window.front().is_some_and(|&(t, _)| now.duration_since(t) > WD_WINDOW) {
+            self.window.pop_front();
+        }
+        let oldest = self.window.front().map_or(s.glitches, |&(_, g)| g);
+        let cooled = self.last_rebuild.is_none_or(|t| now.duration_since(t) >= WD_COOLDOWN);
+        if s.glitches.saturating_sub(oldest) >= WD_GLITCHES && cooled {
+            return Some(Reason::Glitches);
+        }
+        if s.uptime >= HYGIENE_UPTIME && s.silent_for >= HYGIENE_SILENCE {
+            return Some(Reason::Hygiene);
+        }
+        None
+    }
 }
 
 struct App {
@@ -33,7 +162,17 @@ struct App {
     tray: TrayIcon,
     status: Option<String>,
     level: f32,
-    shown: (bool, bool, u8),
+    icons: Icons,
+    shown_icon: (bool, bool, u8),
+    shown_tip: String,
+    last_icon_at: Instant,
+    /// The selected denoiser isn't what is running (model missing / failing).
+    degraded: bool,
+    /// Windows is asleep (or about to be): don't run or rebuild streams.
+    suspended: bool,
+    /// Restarts after wake-up are held back until this moment.
+    resume_until: Instant,
+    wd: Watchdog,
     login: bool,
     restart_at: Option<Instant>,
     fails: u32,
@@ -51,8 +190,19 @@ struct App {
 /// window a missing saved device is waited for instead of being replaced and overwritten.
 const BOOT_GRACE: Duration = Duration::from_secs(60);
 
+/// The GUI thread owns the tray icon and menus, which need a single-threaded COM apartment (and
+/// `tao` initialises OLE on it). The audio threads create their own MTA.
+fn init_sta() {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    // Fails harmlessly with RPC_E_CHANGED_MODE if something already chose another model.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+}
+
 pub fn run() -> anyhow::Result<()> {
-    let _ = wasapi::initialize_mta();
+    init_sta();
+    // A windowless tray app is an EcoQoS candidate; opt out so audio isn't throttled while a game
+    // has the foreground.
+    power::disable_power_throttling();
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -62,16 +212,25 @@ pub fn run() -> anyhow::Result<()> {
             let _ = p.lock().unwrap().send_event(UserEvent::Menu(e.id.0));
         }));
     }
-    spawn_ticker(proxy.clone());
+    let tick_pending = Arc::new(AtomicBool::new(false));
+    spawn_ticker(proxy.clone(), tick_pending.clone());
     let _notify = register_device_notifications(proxy.clone());
+    let _power = {
+        let p = Mutex::new(proxy.clone());
+        power::register(move |ev| {
+            let ev = match ev {
+                PowerEvent::Suspend => UserEvent::PowerSuspend,
+                PowerEvent::Resume => UserEvent::PowerResume,
+            };
+            let _ = p.lock().unwrap_or_else(|e| e.into_inner()).send_event(ev);
+        })
+    };
 
     let st = Settings::load();
     let params = Params::new(st.denoise, st.highpass, st.limiter, st.agc);
     params.gate.store(st.gate, Relaxed);
-    let tray = TrayIconBuilder::new()
-        .with_icon(icon::render(false, false, 0.0))
-        .with_tooltip("Sordino")
-        .build()?;
+    let icons = Icons::new();
+    let tray = TrayIconBuilder::new().with_icon(icons.off.clone()).with_tooltip("Sordino").build()?;
     let mut app = App {
         st,
         params,
@@ -81,7 +240,14 @@ pub fn run() -> anyhow::Result<()> {
         tray,
         status: None,
         level: 0.0,
-        shown: (false, false, 255),
+        icons,
+        shown_icon: (false, false, 255),
+        shown_tip: "Sordino".to_string(),
+        last_icon_at: Instant::now() - Duration::from_secs(60),
+        degraded: false,
+        suspended: false,
+        resume_until: Instant::now(),
+        wd: Watchdog::default(),
         login: settings::launch_at_login(),
         restart_at: None,
         fails: 0,
@@ -113,6 +279,7 @@ pub fn run() -> anyhow::Result<()> {
                 app.sync_ui();
             }
             Event::UserEvent(UserEvent::Tick) => {
+                tick_pending.store(false, Release);
                 app.tick();
                 app.sync_ui();
             }
@@ -120,23 +287,33 @@ pub fn run() -> anyhow::Result<()> {
                 app.refresh_devices();
                 // Boot / hot-plug produces bursts of events: debounce into one (re)start attempt
                 // instead of opening and closing streams for each, which makes games lose audio.
-                if app.st.enabled && app.pipe.is_none() {
-                    app.restart_at = Some(Instant::now() + Duration::from_millis(1500));
+                if app.st.enabled && app.pipe.is_none() && !app.suspended {
+                    app.restart_at = Some((Instant::now() + Duration::from_millis(1500)).max(app.resume_until));
                 }
                 app.sync_ui();
             }
             Event::UserEvent(UserEvent::DefaultChanged) => {
                 app.default_changed();
             }
+            Event::UserEvent(UserEvent::PowerSuspend) => {
+                app.suspend();
+                app.sync_ui();
+            }
+            Event::UserEvent(UserEvent::PowerResume) => {
+                app.resume();
+                app.sync_ui();
+            }
             _ => {}
         }
     })
 }
 
-fn spawn_ticker(proxy: EventLoopProxy<UserEvent>) {
+/// Posts a `Tick` every 100 ms, but never while the previous one is still unhandled: if the UI
+/// thread is blocked (Explorer stalling `Shell_NotifyIconW`) ticks must not pile up in the queue.
+fn spawn_ticker(proxy: EventLoopProxy<UserEvent>, pending: Arc<AtomicBool>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(100));
-        if proxy.send_event(UserEvent::Tick).is_err() {
+        if !pending.swap(true, AcqRel) && proxy.send_event(UserEvent::Tick).is_err() {
             break;
         }
     });
@@ -237,6 +414,7 @@ impl App {
                 self.pipe = Some(p);
                 self.status = None;
                 self.fails = 0;
+                self.wd.reset();
                 // Switch the Windows default only once audio really flows (see `tick`).
                 self.default_pending = true;
             }
@@ -265,6 +443,38 @@ impl App {
             p.stop();
         }
         self.level = 0.0;
+        self.degraded = false;
+    }
+
+    /// Windows is going to sleep: release the audio streams. Settings and the default device are
+    /// left alone; everything is rebuilt on wake.
+    fn suspend(&mut self) {
+        self.suspended = true;
+        self.restart_at = None;
+        self.stop_pipeline();
+        self.menu_dirty = true;
+    }
+
+    fn resume(&mut self) {
+        self.suspended = false;
+        self.resume_until = Instant::now() + RESUME_GRACE;
+        self.fails = 0;
+        self.status = None;
+        if self.st.enabled {
+            self.restart_at = Some(self.resume_until);
+        }
+        self.menu_dirty = true;
+    }
+
+    /// Restarts the pipeline for a health problem. A silent refresh must never churn the Windows
+    /// default device, or Discord / games would see the default microphone change.
+    fn rebuild(&mut self, why: Reason) {
+        log::warn!("rebuilding the audio pipeline: {why:?}");
+        self.wd.rebuilt(Instant::now());
+        self.start();
+        if why == Reason::Hygiene && self.pipe.is_some() {
+            self.default_pending = false;
+        }
     }
 
     fn stop(&mut self) {
@@ -287,7 +497,11 @@ impl App {
     }
 
     fn tick(&mut self) {
+        if self.suspended {
+            return;
+        }
         let mut apply = false;
+        let mut rebuild = None;
         if let Some(p) = &self.pipe {
             let peak = p.take_peak();
             self.level = peak.max(self.level * 0.85);
@@ -297,8 +511,16 @@ impl App {
                 self.status = Some(err);
                 self.schedule_restart();
                 self.menu_dirty = true;
-            } else if self.default_pending && p.is_flowing() {
-                apply = true;
+            } else {
+                let degraded = p.engine_degraded();
+                if degraded != self.degraded {
+                    self.degraded = degraded;
+                    self.menu_dirty = true;
+                }
+                if self.default_pending && p.is_flowing() {
+                    apply = true;
+                }
+                rebuild = self.wd.check(Instant::now(), &Snapshot::of(p));
             }
         } else {
             self.level = 0.0;
@@ -306,6 +528,9 @@ impl App {
         if apply {
             self.default_pending = false;
             self.apply_default();
+        }
+        if let Some(why) = rebuild {
+            self.rebuild(why);
         }
         if self.stale_pending && self.last_stale_check.elapsed() >= Duration::from_secs(2) {
             self.last_stale_check = Instant::now();
@@ -489,7 +714,8 @@ impl App {
         if let Some(s) = &self.status {
             let _ = menu.append(&MenuItem::with_id("status", truncate(s, 90), false, None));
         } else if running {
-            let _ = menu.append(&MenuItem::with_id("status", "Cleaning your voice", false, None));
+            let text = if self.degraded { "Reduced quality: voice engine unavailable" } else { "Cleaning your voice" };
+            let _ = menu.append(&MenuItem::with_id("status", text, false, None));
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
 
@@ -539,6 +765,18 @@ impl App {
         menu
     }
 
+    fn tooltip(&self) -> String {
+        match (&self.status, self.pipe.is_some()) {
+            (Some(s), _) if self.st.enabled => format!("Sordino: {}", truncate(s, 100)),
+            (_, true) if self.degraded => "Sordino: on (reduced quality)".to_string(),
+            (_, true) => "Sordino: on".to_string(),
+            _ => "Sordino: off".to_string(),
+        }
+    }
+
+    /// Brings the tray in line with the app state. Every icon / tooltip change is a synchronous
+    /// `Shell_NotifyIconW` round trip to Explorer, so each is only issued when it really changed,
+    /// and the speech meter is limited to a few updates per second.
     fn sync_ui(&mut self) {
         if self.menu_dirty {
             self.menu_dirty = false;
@@ -547,16 +785,19 @@ impl App {
         let on = self.pipe.is_some();
         let err = self.status.is_some() && self.st.enabled;
         let lvl = (self.level.sqrt() * 6.0).round().min(6.0) as u8;
-        let want = (on, err, if on { lvl } else { 0 });
-        if want != self.shown {
-            self.shown = want;
-            let _ = self.tray.set_icon(Some(icon::render(on, err, want.2 as f32 / 6.0)));
-            let tip = match (&self.status, on) {
-                (Some(s), _) if self.st.enabled => format!("Sordino: {}", truncate(s, 100)),
-                (_, true) => "Sordino: on".to_string(),
-                _ => "Sordino: off".to_string(),
-            };
-            let _ = self.tray.set_tooltip(Some(tip));
+        let want = (on, err, if on && !err { lvl } else { 0 });
+        if want != self.shown_icon {
+            let state_change = (want.0, want.1) != (self.shown_icon.0, self.shown_icon.1);
+            if state_change || self.last_icon_at.elapsed() >= METER_MIN_INTERVAL {
+                self.shown_icon = want;
+                self.last_icon_at = Instant::now();
+                let _ = self.tray.set_icon(Some(self.icons.get(want)));
+            }
+        }
+        let tip = self.tooltip();
+        if tip != self.shown_tip {
+            let _ = self.tray.set_tooltip(Some(tip.clone()));
+            self.shown_tip = tip;
         }
     }
 }
@@ -566,5 +807,102 @@ fn truncate(s: &str, n: usize) -> String {
         s.to_string()
     } else {
         format!("{}…", s.chars().take(n - 1).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn healthy() -> Snapshot {
+        Snapshot {
+            uptime: Duration::from_secs(60),
+            flowing: true,
+            capture_age: Duration::from_millis(5),
+            render_age: Duration::from_millis(5),
+            dsp_age: Duration::from_millis(5),
+            glitches: 0,
+            silent_for: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn healthy_pipeline_is_left_alone() {
+        let mut wd = Watchdog::default();
+        assert_eq!(wd.check(Instant::now(), &healthy()), None);
+    }
+
+    #[test]
+    fn nothing_is_judged_during_the_startup_grace() {
+        let mut wd = Watchdog::default();
+        let s = Snapshot { uptime: Duration::from_secs(1), capture_age: Duration::from_secs(9), glitches: 50, ..healthy() };
+        assert_eq!(wd.check(Instant::now(), &s), None);
+        let s = Snapshot { flowing: false, capture_age: Duration::from_secs(9), ..healthy() };
+        assert_eq!(wd.check(Instant::now(), &s), None);
+    }
+
+    #[test]
+    fn a_silent_stream_stall_triggers_a_rebuild() {
+        let mut wd = Watchdog::default();
+        let now = Instant::now();
+        let s = Snapshot { render_age: Duration::from_millis(2600), ..healthy() };
+        assert_eq!(wd.check(now, &s), Some(Reason::Stalled("virtual mic")));
+        let s = Snapshot { capture_age: Duration::from_secs(3), ..healthy() };
+        assert_eq!(wd.check(now, &s), Some(Reason::Stalled("microphone")));
+        let s = Snapshot { dsp_age: Duration::from_secs(3), ..healthy() };
+        assert_eq!(wd.check(now, &s), Some(Reason::Stalled("voice engine")));
+    }
+
+    #[test]
+    fn glitch_storms_rebuild_but_a_slow_trickle_does_not() {
+        let mut wd = Watchdog::default();
+        let t0 = Instant::now();
+        // One glitch every 3 s never reaches 6 inside any 10 s window.
+        for i in 0..40u64 {
+            let s = Snapshot { glitches: i / 3, ..healthy() };
+            assert_eq!(wd.check(t0 + Duration::from_secs(i), &s), None, "trickle at t={i}");
+        }
+        // A burst of 6 inside a few seconds does.
+        let mut wd = Watchdog::default();
+        assert_eq!(wd.check(t0, &Snapshot { glitches: 3, ..healthy() }), None);
+        assert_eq!(wd.check(t0 + Duration::from_secs(2), &Snapshot { glitches: 9, ..healthy() }), Some(Reason::Glitches));
+    }
+
+    #[test]
+    fn glitch_rebuilds_are_rate_limited() {
+        let mut wd = Watchdog::default();
+        let t0 = Instant::now();
+        wd.rebuilt(t0);
+        let burst = Snapshot { glitches: 0, ..healthy() };
+        assert_eq!(wd.check(t0 + Duration::from_secs(5), &burst), None);
+        let burst = Snapshot { glitches: 10, ..healthy() };
+        assert_eq!(wd.check(t0 + Duration::from_secs(6), &burst), None, "inside the cooldown");
+        let mut wd = Watchdog::default();
+        wd.rebuilt(t0);
+        assert_eq!(wd.check(t0 + Duration::from_secs(70), &Snapshot { glitches: 0, ..healthy() }), None);
+        assert_eq!(wd.check(t0 + Duration::from_secs(71), &Snapshot { glitches: 10, ..healthy() }), Some(Reason::Glitches));
+    }
+
+    #[test]
+    fn preventive_refresh_needs_two_hours_and_twenty_quiet_seconds() {
+        let mut wd = Watchdog::default();
+        let now = Instant::now();
+        let old = Snapshot { uptime: Duration::from_secs(2 * 3600 + 1), ..healthy() };
+        assert_eq!(wd.check(now, &Snapshot { silent_for: Duration::from_secs(19), ..old }), None, "mid-callout");
+        let old = Snapshot { uptime: Duration::from_secs(2 * 3600 + 1), silent_for: Duration::from_secs(21), ..healthy() };
+        assert_eq!(wd.check(now, &old), Some(Reason::Hygiene));
+        let young = Snapshot { uptime: Duration::from_secs(3600), silent_for: Duration::from_secs(600), ..healthy() };
+        assert_eq!(wd.check(now, &young), None);
+    }
+
+    #[test]
+    fn nine_distinct_icons_cover_every_state() {
+        let icons = Icons::new();
+        for lvl in 0..=6u8 {
+            let _ = icons.get((true, false, lvl));
+        }
+        let _ = icons.get((false, false, 0));
+        let _ = icons.get((true, true, 3));
+        let _ = icons.get((true, false, 200)); // out-of-range levels clamp
     }
 }

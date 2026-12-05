@@ -1,11 +1,18 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+use mimalloc::MiMalloc;
 use sordino::pipeline::{Config, Pipeline};
 use sordino::{app, devices, dsp, settings, wavio};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// The neural denoiser allocates thousands of small buffers per 10 ms frame. Windows' shared process
+/// heap fragments and contends with the UI over days of uptime; mimalloc uses lock-free per-thread
+/// heaps instead.
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 const USAGE: &str = "Sordino for Windows
 
@@ -99,8 +106,8 @@ fn main() -> anyhow::Result<()> {
         wavio::write_mono_48k(Path::new(out), &dsp::process_buffer_engine(params, &input, hp, engine))?;
         return Ok(());
     }
-    let _ = wasapi::initialize_mta();
     if has("--list-devices") {
+        let _ = wasapi::initialize_mta();
         println!("Microphones:");
         let default = devices::default_capture_id();
         for d in devices::list(devices::DirectionKind::Capture) {
@@ -114,9 +121,11 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if has("--restore-default") {
+        let _ = wasapi::initialize_mta();
         return restore_default();
     }
     if has("--selftest") {
+        let _ = wasapi::initialize_mta();
         return selftest(&args);
     }
     if !single_instance() {

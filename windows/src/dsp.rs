@@ -80,25 +80,69 @@ struct VadFeatures {
     voice_band_ratio: f32,
 }
 
+/// Result of one [`Denoiser::run`].
+enum Run {
+    /// RNNoise: the features are final.
+    Done(VadFeatures),
+    /// DPDFNet enhanced the frame; the caller restores unity gain and then calls
+    /// [`Denoiser::analyze`] so the speech detector sees true levels.
+    Enhanced,
+    /// DPDFNet failed on this frame: `output` is the unprocessed input.
+    Failed,
+}
+
 impl Denoiser {
-    fn new(engine: Engine) -> Self {
+    /// The denoiser, and whether it had to fall back to RNNoise because the model didn't load.
+    fn new(engine: Engine) -> (Self, bool) {
         let bp = Biquad::bandpass(1200.0, 0.45);
         let size = match engine {
-            Engine::Rnnoise => return Denoiser::Rnn { st: DenoiseState::new(), bp },
+            Engine::Rnnoise => return (Denoiser::Rnn { st: DenoiseState::new(), bp }, false),
             Engine::Dpdfnet2 => Size::Two,
             Engine::Dpdfnet8 => Size::Eight,
         };
         match Dpdfnet::new(size) {
-            Ok(m) => Denoiser::Dpd { model: Box::new(m), side_vad: DenoiseState::new(), bp },
+            Ok(m) => (Denoiser::Dpd { model: Box::new(m), side_vad: DenoiseState::new(), bp }, false),
             Err(e) => {
                 log::error!("DPDFNet failed to load ({e}); falling back to RNNoise");
-                Denoiser::Rnn { st: DenoiseState::new(), bp }
+                (Denoiser::Rnn { st: DenoiseState::new(), bp }, true)
             }
         }
     }
 
-    /// `input`/`output` are in [-1, 1]. Returns neural VAD probability + spectral cues.
-    fn run(&mut self, input: &[f32; FRAME], output: &mut [f32; FRAME]) -> VadFeatures {
+    /// Speech detector features of a unity-gain denoised frame (DPDFNet only).
+    fn analyze(&mut self, wet: &[f32; FRAME]) -> VadFeatures {
+        let Denoiser::Dpd { side_vad, bp, .. } = self else {
+            return VadFeatures { prob: 0.0, rms: frame_rms(wet), voice_band_ratio: 0.0 };
+        };
+        let mut e_tot = 0.0f32;
+        let mut e_band = 0.0f32;
+        for &s in wet.iter() {
+            e_tot += s * s;
+            let b = bp.run(s);
+            e_band += b * b;
+        }
+        let rms = (e_tot / FRAME as f32).sqrt();
+        let voice_band_ratio = e_band / (e_tot + 1e-12);
+        // Normalize the cleaned frame into RNNoise's sweet spot (~-22 dBFS, max +36 dB)
+        // so soft voices and whispers get an accurate neural VAD score, while true
+        // digital silence (< -76 dBFS) stays at 0 without amplifying float residue.
+        let mut side_in = [0.0f32; FRAME];
+        let mut side_out = [0.0f32; FRAME];
+        let prob = if rms < 1.5e-4 {
+            let _ = side_vad.process_frame(&mut side_out, &side_in);
+            0.0
+        } else {
+            let gain = (0.08 / rms).clamp(1.0, 64.0) * 32768.0;
+            for i in 0..FRAME {
+                side_in[i] = (wet[i] * gain).clamp(-32767.0, 32767.0);
+            }
+            side_vad.process_frame(&mut side_out, &side_in)
+        };
+        VadFeatures { prob, rms, voice_band_ratio }
+    }
+
+    /// `input`/`output` are in [-1, 1].
+    fn run(&mut self, input: &[f32; FRAME], output: &mut [f32; FRAME]) -> Run {
         match self {
             Denoiser::Rnn { st, bp } => {
                 let mut scaled = [0.0f32; FRAME];
@@ -116,39 +160,14 @@ impl Denoiser {
                 }
                 let rms = (e_tot / FRAME as f32).sqrt();
                 let voice_band_ratio = e_band / (e_tot + 1e-12);
-                VadFeatures { prob, rms, voice_band_ratio }
+                Run::Done(VadFeatures { prob, rms, voice_band_ratio })
             }
-            Denoiser::Dpd { model, side_vad, bp } => {
+            Denoiser::Dpd { model, .. } => {
                 if model.process(input, output).is_err() {
                     output.copy_from_slice(input);
-                    let rms = frame_rms(output);
-                    return VadFeatures { prob: 0.5, rms, voice_band_ratio: 0.5 };
+                    return Run::Failed;
                 }
-                let mut e_tot = 0.0f32;
-                let mut e_band = 0.0f32;
-                for &s in output.iter() {
-                    e_tot += s * s;
-                    let b = bp.run(s);
-                    e_band += b * b;
-                }
-                let rms = (e_tot / FRAME as f32).sqrt();
-                let voice_band_ratio = e_band / (e_tot + 1e-12);
-                // Normalize the cleaned frame into RNNoise's sweet spot (~-22 dBFS, max +36 dB)
-                // so soft voices and whispers get an accurate neural VAD score, while true
-                // digital silence (< -76 dBFS) stays at 0 without amplifying float residue.
-                let mut side_in = [0.0f32; FRAME];
-                let mut side_out = [0.0f32; FRAME];
-                let prob = if rms < 1.5e-4 {
-                    let _ = side_vad.process_frame(&mut side_out, &side_in);
-                    0.0
-                } else {
-                    let gain = (0.08 / rms).clamp(1.0, 64.0) * 32768.0;
-                    for i in 0..FRAME {
-                        side_in[i] = (output[i] * gain).clamp(-32767.0, 32767.0);
-                    }
-                    side_vad.process_frame(&mut side_out, &side_in)
-                };
-                VadFeatures { prob, rms, voice_band_ratio }
+                Run::Enhanced
             }
         }
     }
@@ -655,6 +674,10 @@ pub struct Chain {
     pending: Vec<f32>,
     wet: f32, // 0..1 crossfade between dry and denoised
     warmup: bool,
+    /// DPDFNet was requested but could not be loaded: RNNoise runs instead.
+    fell_back: bool,
+    /// Frames left in which a recent DPDFNet runtime failure still counts as degraded.
+    degraded_frames: u32,
     pub vad: f32,
     pub peak: f32, // peak of the last processed frame (post chain)
 }
@@ -669,22 +692,31 @@ impl Chain {
     }
 
     pub fn with_engine(params: Arc<Params>, hp_hz: f32, engine: Engine) -> Self {
+        let (dn, fell_back) = Denoiser::new(engine);
         Self {
             params,
             hp: Biquad::highpass(hp_hz),
             presence: Biquad::peaking_eq(3000.0, 0.9, 3.0),
             pre: PreLeveler::new(),
             dry_hist: std::iter::repeat_n([0.0; FRAME], LATENCY_HOPS).collect(),
-            dn: Denoiser::new(engine),
+            dn,
             gate: Gate::new(),
             agc: Agc::new(),
             lim: Limiter::new(),
             pending: Vec::with_capacity(FRAME * 4),
             wet: 1.0,
             warmup: true,
+            fell_back,
+            degraded_frames: 0,
             vad: 0.0,
             peak: 0.0,
         }
+    }
+
+    /// True when the selected denoiser isn't what is actually running: DPDFNet failed to load
+    /// (RNNoise is in use) or it recently errored on live frames (those pass through unprocessed).
+    pub fn degraded(&self) -> bool {
+        self.fell_back || self.degraded_frames > 0
     }
 
     /// Feeds samples and appends every finished 10 ms frame to `out`.
@@ -737,7 +769,17 @@ impl Chain {
 
         // The denoiser always runs so its state stays warm; the crossfade handles toggling.
         let mut wet = [0.0f32; FRAME];
-        let mut feat = self.dn.run(&dn_in, &mut wet);
+        let mut run_features = match self.dn.run(&dn_in, &mut wet) {
+            Run::Done(f) => Some(f),
+            Run::Enhanced => {
+                self.degraded_frames = self.degraded_frames.saturating_sub(1);
+                None
+            }
+            Run::Failed => {
+                self.degraded_frames = 300;
+                Some(VadFeatures { prob: 0.5, rms: frame_rms(&wet), voice_band_ratio: 0.5 })
+            }
+        };
         if use_pre {
             // Divide out exactly the gain ramp that was applied to the audio now leaving DPDFNet.
             for i in 0..FRAME {
@@ -760,8 +802,13 @@ impl Chain {
                     }
                 }
             }
-            feat.rms = frame_rms(&wet);
+            if let Some(f) = run_features.as_mut() {
+                f.rms = frame_rms(&wet);
+            }
         }
+        // Speech detector on the unity-gain frame: the PreLeveler's boost (up to +12 dB) is divided
+        // out above, so the digital-silence cutoff and the RNNoise sidechain see the true levels.
+        let mut feat = run_features.unwrap_or_else(|| self.dn.analyze(&wet));
         self.dry_hist.pop_front();
         self.dry_hist.push_back(*f);
 

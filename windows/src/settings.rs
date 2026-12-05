@@ -79,8 +79,8 @@ pub fn launch_at_login() -> bool {
 }
 
 pub fn set_launch_at_login(on: bool) -> std::io::Result<()> {
-    use winreg::{enums::{HKEY_CURRENT_USER, KEY_SET_VALUE}, RegKey};
-    let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)?;
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
     if on {
         let exe = std::env::current_exe()?;
         key.set_value(RUN_VALUE, &format!("\"{}\"", exe.display()))
