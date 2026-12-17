@@ -1,8 +1,9 @@
 name: Models
 
-# Publishes the DPDFNet voice models once, under a models-vN tag (e.g. models-v1), instead of
-# re-uploading ~25 MB with every app release. install.ps1 downloads them from the pinned tag.
-# To ship new or changed models: update windows/models, bump the tag (models-v2) and ModelsTag in install.ps1.
+# Publishes the voice models (DPDFNet *.onnx and DeepFilterNet3 *.tar.gz) once, under a models-vN tag
+# (e.g. models-v2), instead of re-uploading ~33 MB with every app release. install.ps1 downloads them
+# from the pinned tag.
+# To ship new or changed models: update windows/models, bump the tag (models-v3) and ModelsTag in install.ps1.
 on:
   push:
     tags: ["models-v*"]
@@ -20,7 +21,7 @@ jobs:
       - name: Checksums
         working-directory: windows/models
         run: |
-          for f in *.onnx; do sha256sum "$f" | tee "$f.sha256"; done
+          for f in *.onnx *.tar.gz; do sha256sum "$f" | tee "$f.sha256"; done
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
@@ -28,10 +29,15 @@ jobs:
         with:
           name: Voice models (${{ github.ref_name }})
           body: |
-            DPDFNet voice models (Apache-2.0, see `windows/models/LICENSE-DPDFNet.txt`), published once and
-            downloaded by `install.ps1`. Not an app release: get Sordino from the latest `v*` release.
+            Voice models, published once and downloaded by `install.ps1`: DPDFNet-2 / DPDFNet-8
+            (Apache-2.0, see `windows/models/LICENSE-DPDFNet.txt`) and DeepFilterNet3 (MIT or Apache-2.0,
+            see `windows/models/LICENSE-DeepFilterNet.txt`). Not an app release: get Sordino from the
+            latest `v*` release.
           make_latest: false
           files: |
             windows/models/*.onnx
             windows/models/*.onnx.sha256
+            windows/models/*.tar.gz
+            windows/models/*.tar.gz.sha256
             windows/models/LICENSE-DPDFNet.txt
+            windows/models/LICENSE-DeepFilterNet.txt

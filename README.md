@@ -35,7 +35,7 @@ other filters. Sordino does the cleaning once, before your voice reaches any app
 
 | | Windows | macOS |
 | --- | --- | --- |
-| Noise removal | DPDFNet neural denoiser (RNNoise as a light fallback) | Apple Voice Isolation / Voice Processing |
+| Noise removal | Neural denoisers (DeepFilterNet3 / DPDFNet-2 / DPDFNet-8) that Auto mode swaps by CPU load and room noise (RNNoise as a manual light option) | Apple Voice Isolation / Voice Processing |
 | Echo cancellation | No, use headphones | Yes, with Voice Processing |
 | Extras | High-pass filter, auto gain, peak limiter | High-pass filter, auto gain, peak limiter |
 | Virtual mic driver | [VB-CABLE](https://vb-audio.com/Cable/) | [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole) |
@@ -106,9 +106,10 @@ The installer:
 1. Installs the **VB-CABLE** virtual audio driver. Windows asks for administrator approval once, and
    the download is checked against a pinned SHA-256. If Windows asks you to restart, restart and run
    the installer again.
-2. Asks which voice models to download (DPDFNet-8 ~14 MB, DPDFNet-2 ~10 MB, or none for RNNoise only;
-   Enter installs both). Each is checked against a SHA-256. For scripts, set `SORDINO_MODELS` to
-   `dpdfnet8,dpdfnet2`, `all` or `none` to skip the question. Run the installer again to add more.
+2. Asks which voice models to download (DPDFNet-8 ~14 MB, DPDFNet-2 ~10 MB, DeepFilterNet3 ~8 MB, or none
+   for RNNoise only; Enter installs all). Each is checked against a SHA-256. For scripts, set
+   `SORDINO_MODELS` to `dpdfnet8,dpdfnet2,deepfilter3`, `all` or `none` to skip the question. Run the
+   installer again to add more.
 3. Installs Sordino to `%LOCALAPPDATA%\Sordino`, adds a Start Menu shortcut and starts it.
 
 Sordino is not code-signed. If you download `sordino.exe` by hand, SmartScreen may warn you: click
@@ -166,7 +167,7 @@ On Windows the icon is green when on, grey when off, amber on an error, and its 
 | **Microphone** | The real mic to clean up. |
 | **Virtual Mic** | Where cleaned audio goes. Leave it on the cable / BlackHole device. |
 | **Noise Suppression** *(Windows)* | The neural denoiser. Turn it off to hear the difference. |
-| **Voice Engine** *(Windows)* | *Best quality* (DPDFNet-8, default, about half a CPU core), *Lighter on CPU* (DPDFNet-2), or *Minimal* (RNNoise, tiny but can garble speech under loud close noise like a fan). |
+| **Voice Engine** *(Windows)* | *Auto — Smart CPU & Quality* (default: picks DeepFilterNet3, DPDFNet-2 or DPDFNet-8 live from CPU load and room noise), or pin *Maximum* (DPDFNet-8), *Balanced* (DPDFNet-2), *Ultra-Light* (DeepFilterNet3) or *Minimal* (RNNoise, tiny but can garble speech under loud close noise like a fan). *Auto-adapt under high CPU* also protects a pinned engine. |
 | **Voice Isolation** *(Mac)* | Apple's strongest noise removal. Best with headphones. |
 | **Voice Processing** *(Mac)* | Noise removal plus echo cancellation. Use on laptop speakers. |
 | **Reduce Air Thumps** | 90 Hz high-pass: rumble, desk bumps, breath pops. |
@@ -182,7 +183,7 @@ Windows settings are stored in `%APPDATA%\Sordino\settings.json`.
 
 ```
 Windows
-  Mic ─► high-pass ─► DPDFNet denoiser ─► auto gain ─► limiter ─► CABLE Input ─► apps use "CABLE Output"
+  Mic ─► high-pass ─► neural denoiser (auto-selected) ─► auto gain ─► limiter ─► CABLE Input ─► apps use "CABLE Output"
 
 macOS
   Mic ─► Apple voice processing ─► high-pass ─► limiter ─► BlackHole 2ch ─► apps use "BlackHole 2ch"
@@ -287,8 +288,8 @@ Command-line options:
 
 ```powershell
 sordino.exe --list-devices
-sordino.exe --selftest [--mic TEXT] [--file in.wav] [--seconds 8] [--engine dpdfnet2]
-sordino.exe --process-file in.wav out.wav [--engine rnnoise|dpdfnet2|dpdfnet8] [--agc]
+sordino.exe --selftest [--mic TEXT] [--file in.wav] [--seconds 8] [--engine auto|deepfilter3|dpdfnet2|dpdfnet8|rnnoise]
+sordino.exe --process-file in.wav out.wav [--engine auto|deepfilter3|dpdfnet2|dpdfnet8|rnnoise] [--agc]
 sordino.exe --restore-default
 ```
 
@@ -313,7 +314,7 @@ underruns/overflows.
 
 | Path | Contents |
 | --- | --- |
-| [`windows/`](windows) | Rust app: WASAPI capture and render, DPDFNet / RNNoise denoising, tray UI. |
+| [`windows/`](windows) | Rust app: WASAPI capture and render, adaptive DeepFilterNet3 / DPDFNet / RNNoise denoising, tray UI. |
 | [`mac/`](mac) | Swift menu-bar app using Apple voice processing. |
 | [`assets/`](assets) | Logo and icon sources. |
 | [`docs/`](docs) | Audio samples and spectrograms used in this README. |
@@ -333,6 +334,7 @@ git tag v1.0.0 && git push origin v1.0.0
 ## Credits
 
 - [DPDFNet](https://github.com/ceva-ip/DPDFNet) by Ceva (Apache-2.0), a DeepFilterNet2-based speech enhancer, run with [tract](https://github.com/sonos/tract).
+- [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) by Hendrik Schröter et al. (MIT or Apache-2.0), also run with tract.
 - [RNNoise](https://github.com/xiph/rnnoise) via [nnnoiseless](https://github.com/jneem/nnnoiseless) (BSD-3-Clause), the light fallback engine.
 - [VB-CABLE](https://vb-audio.com/Cable/) by VB-Audio, the Windows virtual audio cable (donationware, installed separately, not bundled).
 - [BlackHole](https://github.com/ExistentialAudio/BlackHole) by Existential Audio, the macOS virtual audio driver (GPL-3.0, installed separately, not bundled).

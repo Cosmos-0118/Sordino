@@ -64,7 +64,10 @@ const WD_SETTLE: Duration = Duration::from_secs(4);
 const WD_STALL: Duration = Duration::from_millis(2500);
 /// Glitch bursts are counted over this sliding window...
 const WD_WINDOW: Duration = Duration::from_secs(10);
-/// ...and this many (underruns + overflows + discontinuities + dropped audio) trigger a rebuild...
+/// ...and this many real hardware / driver glitches (WASAPI capture discontinuities) trigger a
+/// rebuild. CPU-induced glitches (ring underruns, dropped raw audio, slow DSP frames) never do: the
+/// adaptive governor and the ring's jitter cushion handle those, and tearing down the VB-CABLE
+/// streams under CPU pressure only makes them worse...
 const WD_GLITCHES: u64 = 6;
 /// ...at most this often, so a persistently bad system doesn't thrash its devices.
 const WD_COOLDOWN: Duration = Duration::from_secs(60);
@@ -72,6 +75,9 @@ const WD_COOLDOWN: Duration = Duration::from_secs(60);
 /// VB-CABLE's internal buffer slip and the audio service's session state while nobody is talking.
 const HYGIENE_UPTIME: Duration = Duration::from_secs(2 * 60 * 60);
 const HYGIENE_SILENCE: Duration = Duration::from_secs(20);
+/// The refresh is put off while the machine is this busy (a game is running) or the governor is
+/// holding the engine down to save CPU: re-opening devices then is exactly the wrong moment.
+const HYGIENE_MAX_CPU: f32 = 0.70;
 /// Minimum spacing of level-only tray icon updates (state changes are immediate).
 const METER_MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// After wake from sleep, USB mics and VB-CABLE need a moment before streams can be reopened.
@@ -93,8 +99,17 @@ struct Snapshot {
     capture_age: Duration,
     render_age: Duration,
     dsp_age: Duration,
+    /// Hardware / driver glitches (capture discontinuities): the only kind the watchdog acts on.
     glitches: u64,
+    /// CPU / DSP glitches (underruns, dropped audio, slow frames): informational, handled by the
+    /// governor and the jitter cushion, never a reason to rebuild.
+    #[allow(dead_code)]
+    dsp_glitches: u64,
     silent_for: Duration,
+    /// System CPU utilisation, 0..=1.
+    sys_cpu: f32,
+    /// The governor is holding the engine down because the CPU is busy.
+    cpu_limited: bool,
 }
 
 impl Snapshot {
@@ -105,8 +120,11 @@ impl Snapshot {
             capture_age: p.last_capture_age(),
             render_age: p.last_render_age(),
             dsp_age: p.last_dsp_age(),
-            glitches: p.glitch_count(),
+            glitches: p.hardware_glitches(),
+            dsp_glitches: p.dsp_glitches(),
             silent_for: p.silent_for(),
+            sys_cpu: p.sys_cpu(),
+            cpu_limited: p.cpu_limited(),
         }
     }
 }
@@ -146,7 +164,7 @@ impl Watchdog {
         if s.glitches.saturating_sub(oldest) >= WD_GLITCHES && cooled {
             return Some(Reason::Glitches);
         }
-        if s.uptime >= HYGIENE_UPTIME && s.silent_for >= HYGIENE_SILENCE {
+        if s.uptime >= HYGIENE_UPTIME && s.silent_for >= HYGIENE_SILENCE && s.sys_cpu < HYGIENE_MAX_CPU && !s.cpu_limited {
             return Some(Reason::Hygiene);
         }
         None
@@ -168,6 +186,10 @@ struct App {
     last_icon_at: Instant,
     /// The selected denoiser isn't what is running (model missing / failing).
     degraded: bool,
+    /// The engine processing audio right now (differs from the selection under Auto / CPU protection).
+    active: dsp::Engine,
+    /// The governor is holding the engine down because the CPU is busy.
+    cpu_limited: bool,
     /// Windows is asleep (or about to be): don't run or rebuild streams.
     suspended: bool,
     /// Restarts after wake-up are held back until this moment.
@@ -245,6 +267,8 @@ pub fn run() -> anyhow::Result<()> {
         shown_tip: "Sordino".to_string(),
         last_icon_at: Instant::now() - Duration::from_secs(60),
         degraded: false,
+        active: dsp::Engine::Rnnoise,
+        cpu_limited: false,
         suspended: false,
         resume_until: Instant::now(),
         wd: Watchdog::default(),
@@ -393,6 +417,22 @@ impl App {
         }
     }
 
+    /// The saved engine selection: Auto, or a pinned engine (the best installed one if the saved
+    /// model isn't installed).
+    fn engine_mode(&self) -> dsp::EngineMode {
+        match dsp::EngineMode::from_name(&self.st.engine) {
+            Some(dsp::EngineMode::Fixed(e)) => dsp::EngineMode::Fixed(e.or_best_available()),
+            Some(auto) => auto,
+            None => dsp::EngineMode::Auto,
+        }
+    }
+
+    /// What the tray shows for the voice engine, e.g. `Auto → DPDFNet-2`,
+    /// `Auto → DeepFilterNet3 (high CPU)` or `DPDFNet-8 → DPDFNet-2 (high CPU)`.
+    fn engine_text(&self) -> String {
+        engine_text(self.engine_mode(), self.active, self.cpu_limited)
+    }
+
     fn selected_output(&self) -> Option<&AudioDevice> {
         self.outs.iter().find(|d| d.id == self.st.output_id)
     }
@@ -406,7 +446,8 @@ impl App {
             input_id: if self.st.input_id.is_empty() { None } else { Some(self.st.input_id.clone()) },
             output_id: self.st.output_id.clone(),
             params: self.params.clone(),
-            engine: dsp::Engine::from_name(&self.st.engine).unwrap_or(dsp::Engine::Dpdfnet8).or_best_available(),
+            engine: self.engine_mode(),
+            adaptive_cpu: self.st.adaptive_cpu,
             source_samples: None,
         };
         match Pipeline::start(cfg) {
@@ -444,6 +485,7 @@ impl App {
         }
         self.level = 0.0;
         self.degraded = false;
+        self.cpu_limited = false;
     }
 
     /// Windows is going to sleep: release the audio streams. Settings and the default device are
@@ -515,6 +557,13 @@ impl App {
                 let degraded = p.engine_degraded();
                 if degraded != self.degraded {
                     self.degraded = degraded;
+                    self.menu_dirty = true;
+                }
+                // The governor may have switched engines: keep the tray in step.
+                let (active, limited) = (p.active_engine(), p.cpu_limited());
+                if active != self.active || limited != self.cpu_limited {
+                    self.active = active;
+                    self.cpu_limited = limited;
                     self.menu_dirty = true;
                 }
                 if self.default_pending && p.is_flowing() {
@@ -642,11 +691,20 @@ impl App {
                 self.save();
             }
             id if id.starts_with("engine:") => {
-                // Re-selecting the active engine must not tear the pipeline down.
+                // Switching engines is live (the governor swaps at a quiet moment): no stream restart.
                 if self.st.engine != id["engine:".len()..] {
                     self.st.engine = id["engine:".len()..].to_string();
                     self.save();
-                    self.restart_if_running();
+                    if let Some(p) = &self.pipe {
+                        p.set_engine_mode(self.engine_mode());
+                    }
+                }
+            }
+            "opt:adaptive" => {
+                self.st.adaptive_cpu = !self.st.adaptive_cpu;
+                self.save();
+                if let Some(p) = &self.pipe {
+                    p.set_adaptive_cpu(self.st.adaptive_cpu);
                 }
             }
             "opt:highpass" => {
@@ -714,7 +772,7 @@ impl App {
         if let Some(s) = &self.status {
             let _ = menu.append(&MenuItem::with_id("status", truncate(s, 90), false, None));
         } else if running {
-            let text = if self.degraded { "Reduced quality: voice engine unavailable" } else { "Cleaning your voice" };
+            let text = if self.degraded { "Reduced quality: voice engine unavailable".to_string() } else { format!("Cleaning your voice · {}", self.engine_text()) };
             let _ = menu.append(&MenuItem::with_id("status", text, false, None));
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
@@ -742,17 +800,21 @@ impl App {
         let opt = |id: &str, text: &str, on: bool| CheckMenuItem::with_id(id, text, true, on, None);
         let _ = menu.append(&opt("opt:denoise", "Noise Suppression", self.st.denoise));
         let eng = Submenu::new("Voice Engine", true);
-        let cur = dsp::Engine::from_name(&self.st.engine).unwrap_or(dsp::Engine::Dpdfnet8).or_best_available();
+        let cur = self.engine_mode();
+        let _ = eng.append(&CheckMenuItem::with_id("engine:auto", "Auto — Smart CPU & Quality", true, cur == dsp::EngineMode::Auto, None));
         // Only models that are installed are listed; the installer adds more (re-run it to change them).
         for (id, label, e) in [
-            ("dpdfnet8", "Best quality (DPDFNet-8)", dsp::Engine::Dpdfnet8),
-            ("dpdfnet2", "Lighter on CPU (DPDFNet-2)", dsp::Engine::Dpdfnet2),
-            ("rnnoise", "Minimal (RNNoise, weakest)", dsp::Engine::Rnnoise),
+            ("dpdfnet8", "Maximum (DPDFNet-8)", dsp::Engine::Dpdfnet8),
+            ("dpdfnet2", "Balanced (DPDFNet-2)", dsp::Engine::Dpdfnet2),
+            ("deepfilter3", "Ultra-Light (DeepFilterNet3)", dsp::Engine::DeepFilter3),
+            ("rnnoise", "Minimal (RNNoise)", dsp::Engine::Rnnoise),
         ] {
             if e.is_available() {
-                let _ = eng.append(&CheckMenuItem::with_id(format!("engine:{id}"), label, true, cur == e, None));
+                let _ = eng.append(&CheckMenuItem::with_id(format!("engine:{id}"), label, true, cur == dsp::EngineMode::Fixed(e), None));
             }
         }
+        let _ = eng.append(&PredefinedMenuItem::separator());
+        let _ = eng.append(&CheckMenuItem::with_id("opt:adaptive", "Auto-adapt under high CPU", true, self.st.adaptive_cpu, None));
         let _ = menu.append(&eng);
         let _ = menu.append(&opt("opt:highpass", "Reduce Air Thumps", self.st.highpass));
         let _ = menu.append(&opt("opt:gate", "Silence Gate", self.st.gate));
@@ -769,7 +831,7 @@ impl App {
         match (&self.status, self.pipe.is_some()) {
             (Some(s), _) if self.st.enabled => format!("Sordino: {}", truncate(s, 100)),
             (_, true) if self.degraded => "Sordino: on (reduced quality)".to_string(),
-            (_, true) => "Sordino: on".to_string(),
+            (_, true) => format!("Sordino: on · {}", self.engine_text()),
             _ => "Sordino: off".to_string(),
         }
     }
@@ -802,6 +864,16 @@ impl App {
     }
 }
 
+/// `Auto → DPDFNet-2`, `Auto → DeepFilterNet3 (high CPU)`, `DPDFNet-8`, `DPDFNet-8 → DPDFNet-2 (high CPU)`.
+fn engine_text(mode: dsp::EngineMode, active: dsp::Engine, cpu_limited: bool) -> String {
+    let suffix = if cpu_limited { " (high CPU)" } else { "" };
+    match mode {
+        dsp::EngineMode::Auto => format!("Auto → {}{suffix}", active.label()),
+        dsp::EngineMode::Fixed(e) if e == active => e.label().to_string(),
+        dsp::EngineMode::Fixed(e) => format!("{} → {}{suffix}", e.label(), active.label()),
+    }
+}
+
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -822,7 +894,10 @@ mod tests {
             render_age: Duration::from_millis(5),
             dsp_age: Duration::from_millis(5),
             glitches: 0,
+            dsp_glitches: 0,
             silent_for: Duration::ZERO,
+            sys_cpu: 0.2,
+            cpu_limited: false,
         }
     }
 
@@ -893,6 +968,52 @@ mod tests {
         assert_eq!(wd.check(now, &old), Some(Reason::Hygiene));
         let young = Snapshot { uptime: Duration::from_secs(3600), silent_for: Duration::from_secs(600), ..healthy() };
         assert_eq!(wd.check(now, &young), None);
+    }
+
+    #[test]
+    fn cpu_and_dsp_glitches_never_rebuild_the_pipeline() {
+        // Thousands of underruns / dropped frames / slow frames under a game's CPU load: the
+        // governor and the jitter cushion deal with it; tearing down VB-CABLE would only hurt.
+        let mut wd = Watchdog::default();
+        let t0 = Instant::now();
+        for i in 0..120u64 {
+            let s = Snapshot { dsp_glitches: i * 500, sys_cpu: 0.97, ..healthy() };
+            assert_eq!(wd.check(t0 + Duration::from_millis(i * 500), &s), None, "rebuilt on DSP glitches at step {i}");
+        }
+    }
+
+    #[test]
+    fn hardware_discontinuities_still_rebuild_even_on_a_busy_cpu() {
+        let mut wd = Watchdog::default();
+        let t0 = Instant::now();
+        assert_eq!(wd.check(t0, &Snapshot { glitches: 0, sys_cpu: 0.95, ..healthy() }), None);
+        assert_eq!(wd.check(t0 + Duration::from_secs(2), &Snapshot { glitches: 8, sys_cpu: 0.95, ..healthy() }), Some(Reason::Glitches));
+    }
+
+    #[test]
+    fn a_stalled_stream_is_still_caught_while_dsp_glitches_pile_up() {
+        let mut wd = Watchdog::default();
+        let s = Snapshot { dsp_glitches: 10_000, dsp_age: Duration::from_secs(3), ..healthy() };
+        assert_eq!(wd.check(Instant::now(), &s), Some(Reason::Stalled("voice engine")));
+    }
+
+    #[test]
+    fn preventive_refresh_is_deferred_while_the_cpu_is_busy_or_saving() {
+        let mut wd = Watchdog::default();
+        let now = Instant::now();
+        let due = Snapshot { uptime: Duration::from_secs(2 * 3600 + 1), silent_for: Duration::from_secs(60), ..healthy() };
+        assert_eq!(wd.check(now, &Snapshot { sys_cpu: 0.71, ..due }), None, "game running");
+        assert_eq!(wd.check(now, &Snapshot { cpu_limited: true, ..due }), None, "governor holding the engine down");
+        assert_eq!(wd.check(now, &Snapshot { sys_cpu: 0.40, ..due }), Some(Reason::Hygiene));
+    }
+
+    #[test]
+    fn tray_text_names_the_adapted_engine_without_claiming_degradation() {
+        use dsp::{Engine, EngineMode};
+        assert_eq!(engine_text(EngineMode::Auto, Engine::Dpdfnet2, false), "Auto → DPDFNet-2");
+        assert_eq!(engine_text(EngineMode::Auto, Engine::DeepFilter3, true), "Auto → DeepFilterNet3 (high CPU)");
+        assert_eq!(engine_text(EngineMode::Fixed(Engine::Dpdfnet8), Engine::Dpdfnet8, false), "DPDFNet-8");
+        assert_eq!(engine_text(EngineMode::Fixed(Engine::Dpdfnet8), Engine::Dpdfnet2, true), "DPDFNet-8 → DPDFNet-2 (high CPU)");
     }
 
     #[test]

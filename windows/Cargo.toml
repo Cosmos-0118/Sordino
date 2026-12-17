@@ -17,6 +17,9 @@ anyhow = "1"
 log = "0.4"
 windows-core = "0.62"
 tract-onnx = "0.23"
+tract-pulse = "0.23"
+flate2 = "1"
+tar = "0.4"
 realfft = "3"
 mimalloc = { version = "0.1", default-features = false }
 

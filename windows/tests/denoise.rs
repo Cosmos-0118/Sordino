@@ -175,14 +175,33 @@ fn check_suppression(engine: dsp::Engine) {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// The neural engines whose models are installed (a CI machine may only have some of them).
+fn neural_engines() -> Vec<dsp::Engine> {
+    [dsp::Engine::DeepFilter3, dsp::Engine::Dpdfnet2, dsp::Engine::Dpdfnet8].into_iter().filter(|e| e.is_available()).collect()
+}
+
 #[test]
 fn rnnoise_suppresses_noise_and_keeps_speech() {
     check_suppression(dsp::Engine::Rnnoise);
 }
 
 #[test]
+fn deepfilter3_suppresses_noise_and_keeps_speech() {
+    if dsp::Engine::DeepFilter3.is_available() {
+        check_suppression(dsp::Engine::DeepFilter3);
+    }
+}
+
+#[test]
 fn dpdfnet_suppresses_noise_and_keeps_speech() {
     check_suppression(dsp::Engine::Dpdfnet2);
+}
+
+#[test]
+fn dpdfnet8_suppresses_noise_and_keeps_speech() {
+    if dsp::Engine::Dpdfnet8.is_available() {
+        check_suppression(dsp::Engine::Dpdfnet8);
+    }
 }
 
 #[test]
@@ -202,15 +221,67 @@ fn dpdfnet_delay_matches_latency_hops() {
 }
 
 #[test]
+fn deepfilter3_delay_matches_latency_hops() {
+    if !dsp::Engine::DeepFilter3.is_available() {
+        return;
+    }
+    let clean = fixture("clean.wav");
+    let params = dsp::Params::new(true, true, true, false);
+    params.gate.store(false, std::sync::atomic::Ordering::Relaxed);
+    let limiter_lookahead = SR / 250; // 4 ms
+    let expected = sordino::deepfilter::LATENCY_HOPS * dsp::FRAME + limiter_lookahead;
+    let out = dsp::process_buffer_engine(params, &clean, 90.0, dsp::Engine::DeepFilter3);
+    let lag = find_lag(&clean, &out);
+    println!("DeepFilterNet3: measured lag {lag} samples (expected {expected})");
+    assert!(lag.abs_diff(expected) <= 48, "DeepFilterNet3 delays by {lag} samples, expected about {expected}");
+}
+
+#[test]
+fn deepfilter3_model_delay_is_exactly_latency_hops() {
+    // Without the chain (no limiter, high-pass or leveler): the raw model against a click train.
+    use sordino::deepfilter::{DeepFilter3, HOP, LATENCY_HOPS};
+    if !dsp::Engine::DeepFilter3.is_available() {
+        return;
+    }
+    let clean = fixture("clean.wav");
+    let mut m = DeepFilter3::new().unwrap();
+    // Speech from the fixture, in whole hops, followed by silence to flush the pipeline.
+    let n = (SR * 3 / HOP) * HOP;
+    let mut input = clean[..n].to_vec();
+    input.extend(std::iter::repeat_n(0.0, HOP * 8));
+    let mut out = Vec::with_capacity(input.len());
+    for h in input.chunks_exact(HOP) {
+        let mut o = [0.0f32; HOP];
+        m.process(h.try_into().unwrap(), &mut o).unwrap();
+        out.extend_from_slice(&o);
+    }
+    let mut best = (f64::MIN, 0usize);
+    for lag in 0..HOP * 8 {
+        let dot: f64 = (0..n).step_by(2).map(|i| (input[i].abs() * out[i + lag].abs()) as f64).sum();
+        if dot > best.0 {
+            best = (dot, lag);
+        }
+    }
+    println!("DeepFilterNet3 raw model lag: {} samples ({} hops)", best.1, best.1 as f32 / HOP as f32);
+    assert!(best.1.abs_diff(LATENCY_HOPS * HOP) <= 48, "raw model lag {} != {}", best.1, LATENCY_HOPS * HOP);
+}
+
+#[test]
 fn clean_speech_passes_through_intact() {
     let clean = fixture("clean.wav");
     let mask = speech_mask(&clean);
-    let out = dsp::process_buffer_engine(dsp::Params::new(true, true, true, false), &clean, 90.0, dsp::Engine::Dpdfnet2);
-    let loss = db(rms(&masked(&clean, &mask, true))) - db(rms(&masked(&out[..clean.len()], &mask, true)));
-    let snr = magnitude_snr(&clean, &out, &mask);
-    println!("clean speech: level change {:+.1} dB, magnitude SNR {:.1} dB", -loss, snr);
-    assert!(loss < 3.0, "clean speech lost {loss:.1} dB");
-    assert!(snr > 6.0, "clean speech distorted: magnitude SNR {snr:.1} dB");
+    let mut engines = neural_engines();
+    if !engines.contains(&dsp::Engine::Dpdfnet2) {
+        engines.push(dsp::Engine::Dpdfnet2); // keeps the original hard requirement
+    }
+    for engine in engines {
+        let out = dsp::process_buffer_engine(dsp::Params::new(true, true, true, false), &clean, 90.0, engine);
+        let loss = db(rms(&masked(&clean, &mask, true))) - db(rms(&masked(&out[..clean.len()], &mask, true)));
+        let snr = magnitude_snr(&clean, &out, &mask);
+        println!("{engine:?} clean speech: level change {:+.1} dB, magnitude SNR {:.1} dB", -loss, snr);
+        assert!(loss < 3.0, "{engine:?}: clean speech lost {loss:.1} dB");
+        assert!(snr > 6.0, "{engine:?}: clean speech distorted: magnitude SNR {snr:.1} dB");
+    }
 }
 
 #[test]
@@ -228,6 +299,19 @@ fn limiter_never_exceeds_ceiling_and_output_is_finite() {
 }
 
 #[test]
+fn limiter_holds_the_ceiling_with_every_neural_engine() {
+    let clean = fixture("clean.wav");
+    // Hot speech, 3x: the limiter must hold -1 dBFS whatever engine feeds it.
+    let hot: Vec<f32> = clean.iter().map(|s| (s * 3.0).clamp(-1.0, 1.0)).collect();
+    for engine in neural_engines() {
+        let out = dsp::process_buffer_engine(dsp::Params::new(true, true, true, true), &hot, 90.0, engine);
+        assert!(out.iter().all(|s| s.is_finite()), "{engine:?}: non-finite output");
+        let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak <= 0.92, "{engine:?}: limiter ceiling exceeded: {peak}");
+    }
+}
+
+#[test]
 fn streaming_in_odd_chunks_matches_one_shot() {
     let clean = fixture("clean.wav");
     let one = dsp::process_buffer(dsp::Params::new(true, true, true, false), &clean[..SR * 3]);
@@ -240,6 +324,24 @@ fn streaming_in_odd_chunks_matches_one_shot() {
     assert!(n > SR * 2);
     for i in 0..n {
         assert!((out[i] - one[i]).abs() < 1e-5, "mismatch at {i}");
+    }
+}
+
+#[test]
+fn frame_by_frame_processing_matches_batch_processing() {
+    // The live pipeline publishes one frame at a time; it must be bit-identical to the batch API.
+    let clean = fixture("clean.wav");
+    for engine in [dsp::Engine::Rnnoise, dsp::Engine::DeepFilter3].into_iter().filter(|e| e.is_available()) {
+        let batch = dsp::process_buffer_engine(dsp::Params::new(true, true, true, true), &clean[..SR * 2], 90.0, engine);
+        let mut chain = dsp::Chain::with_engine(dsp::Params::new(true, true, true, true), 90.0, engine);
+        let mut out = vec![];
+        for f in clean[..SR * 2].chunks_exact(dsp::FRAME) {
+            let mut frame = [0.0f32; dsp::FRAME];
+            frame.copy_from_slice(f);
+            chain.process_frame(&mut frame);
+            out.extend_from_slice(&frame);
+        }
+        assert_eq!(&out[..], &batch[..out.len()], "{engine:?}");
     }
 }
 
@@ -262,19 +364,21 @@ fn post_speech_silence_has_no_vox_leak_with_agc() {
         noisy.push(fan[j] * gf + clicks[j] * gc);
     }
 
-    let params = dsp::Params::new(true, true, true, true); // AGC ON, Gate ON (shipped defaults)
-    let out = dsp::process_buffer_engine(params, &noisy, 90.0, dsp::Engine::Dpdfnet2);
+    for engine in neural_engines() {
+        let params = dsp::Params::new(true, true, true, true); // AGC ON, Gate ON (shipped defaults)
+        let out = dsp::process_buffer_engine(params, &noisy, 90.0, engine);
 
-    // Check the last 2 seconds of noise-only tail: worst 20 ms frame peak must sit well below
-    // any game VOX threshold (e.g. Valorant ~ -45 dBFS).
-    let tail = &out[out.len() - SR * 2..out.len() - SR / 5];
-    let max_frame_peak = tail
-        .chunks(SR / 50)
-        .map(|c| c.iter().fold(0.0f32, |m, s| m.max(s.abs())))
-        .fold(0.0f32, f32::max);
-    let peak_db = db(max_frame_peak as f64);
-    println!("post-speech tail max 20 ms peak (AGC ON, DPDFNet2): {peak_db:.1} dBFS");
-    assert!(peak_db < -65.0, "post-speech noise leaked at {peak_db:.1} dBFS (would trigger VOX)");
+        // Check the last 2 seconds of noise-only tail: worst 20 ms frame peak must sit well below
+        // any game VOX threshold (e.g. Valorant ~ -45 dBFS).
+        let tail = &out[out.len() - SR * 2..out.len() - SR / 5];
+        let max_frame_peak = tail
+            .chunks(SR / 50)
+            .map(|c| c.iter().fold(0.0f32, |m, s| m.max(s.abs())))
+            .fold(0.0f32, f32::max);
+        let peak_db = db(max_frame_peak as f64);
+        println!("post-speech tail max 20 ms peak (AGC ON, {engine:?}): {peak_db:.1} dBFS");
+        assert!(peak_db < -65.0, "{engine:?}: post-speech noise leaked at {peak_db:.1} dBFS (would trigger VOX)");
+    }
 }
 
 #[test]
@@ -290,16 +394,18 @@ fn quiet_whisper_is_preserved_and_lifted_by_agc() {
     let noisy: Vec<f32> = (0..n).map(|i| clean[i] * whisper_scale + pink[i] * noise_scale).collect();
 
     let in_speech_db = db(rms(&masked(&noisy, &mask, true)));
-    let params = dsp::Params::new(true, true, true, true);
-    let out = dsp::process_buffer_engine(params, &noisy, 90.0, dsp::Engine::Dpdfnet2);
-    let out_speech_db = db(rms(&masked(&out[..n], &mask, true)));
-    let tail = &out[n - SR..n - SR / 5];
-    let tail_peak_db = db(tail.iter().fold(0.0f32, |m, s| m.max(s.abs())) as f64);
+    for engine in neural_engines() {
+        let params = dsp::Params::new(true, true, true, true);
+        let out = dsp::process_buffer_engine(params, &noisy, 90.0, engine);
+        let out_speech_db = db(rms(&masked(&out[..n], &mask, true)));
+        let tail = &out[n - SR..n - SR / 5];
+        let tail_peak_db = db(tail.iter().fold(0.0f32, |m, s| m.max(s.abs())) as f64);
 
-    println!("quiet/whisper: in {in_speech_db:.1} -> out {out_speech_db:.1} dBFS (lift {:+.1} dB) | tail peak {tail_peak_db:.1} dBFS", out_speech_db - in_speech_db);
-    assert!(out_speech_db > -28.0, "whisper remained too quiet at {out_speech_db:.1} dBFS");
-    assert!(out_speech_db - in_speech_db > 15.0, "AGC did not lift whisper enough ({:+.1} dB)", out_speech_db - in_speech_db);
-    assert!(tail_peak_db < -65.0, "whisper AGC pumped silence tail to {tail_peak_db:.1} dBFS");
+        println!("{engine:?} quiet/whisper: in {in_speech_db:.1} -> out {out_speech_db:.1} dBFS (lift {:+.1} dB) | tail peak {tail_peak_db:.1} dBFS", out_speech_db - in_speech_db);
+        assert!(out_speech_db > -28.0, "{engine:?}: whisper remained too quiet at {out_speech_db:.1} dBFS");
+        assert!(out_speech_db - in_speech_db > 15.0, "{engine:?}: AGC did not lift whisper enough ({:+.1} dB)", out_speech_db - in_speech_db);
+        assert!(tail_peak_db < -65.0, "{engine:?}: whisper AGC pumped silence tail to {tail_peak_db:.1} dBFS");
+    }
 }
 
 #[test]
@@ -319,10 +425,54 @@ fn whisper_to_shout_stays_below_limiter_ceiling() {
     for &s in speech {
         x.push((s * 2.5).clamp(-0.98, 0.98));
     }
-    let out = dsp::process_buffer_engine(dsp::Params::new(true, true, true, true), &x, 90.0, dsp::Engine::Dpdfnet2);
-    assert!(out.iter().all(|s| s.is_finite()));
-    let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-    println!("whisper->shout peak: {peak:.4} ({:.2} dBFS)", db(peak as f64));
-    assert!(peak > 0.3, "whisper->shout unexpectedly silent: {peak}");
-    assert!(peak <= 0.92, "limiter allowed overshoot during whisper->shout: {peak}");
+    for engine in neural_engines() {
+        let out = dsp::process_buffer_engine(dsp::Params::new(true, true, true, true), &x, 90.0, engine);
+        assert!(out.iter().all(|s| s.is_finite()));
+        let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        println!("{engine:?} whisper->shout peak: {peak:.4} ({:.2} dBFS)", db(peak as f64));
+        assert!(peak > 0.3, "{engine:?}: whisper->shout unexpectedly silent: {peak}");
+        assert!(peak <= 0.92, "{engine:?}: limiter allowed overshoot during whisper->shout: {peak}");
+    }
+}
+
+#[test]
+fn switching_engines_mid_stream_stays_continuous() {
+    // Swap DPDFNet-2 -> DeepFilterNet3 -> DPDFNet-2 inside a real speech clip: no click, no gap.
+    if !(dsp::Engine::Dpdfnet2.is_available() && dsp::Engine::DeepFilter3.is_available()) {
+        return;
+    }
+    let clean = fixture("clean.wav");
+    let n = SR * 4;
+    let x = &clean[..n.min(clean.len())];
+    let params = dsp::Params::new(true, true, true, false);
+    params.gate.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut chain = dsp::Chain::with_engine(params.clone(), 90.0, dsp::Engine::Dpdfnet2);
+    let mut reference = dsp::Chain::with_engine(params, 90.0, dsp::Engine::Dpdfnet2);
+    let (mut out, mut want) = (vec![], vec![]);
+    for (k, f) in x.chunks_exact(dsp::FRAME).enumerate() {
+        if k == 100 {
+            chain.offer_engine(dsp::prepare_denoiser(dsp::Engine::DeepFilter3).unwrap(), true);
+        }
+        if k == 250 {
+            chain.offer_engine(dsp::prepare_denoiser(dsp::Engine::Dpdfnet2).unwrap(), true);
+        }
+        let mut a = [0.0f32; dsp::FRAME];
+        a.copy_from_slice(f);
+        let mut b = a;
+        chain.process_frame(&mut a);
+        reference.process_frame(&mut b);
+        out.extend_from_slice(&a);
+        want.extend_from_slice(&b);
+    }
+    assert_eq!(chain.engine(), dsp::Engine::Dpdfnet2);
+    assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    // Energy over each second stays within a few dB of the engine that never switched.
+    for sec in 0..3 {
+        let (a, b) = (&out[sec * SR..(sec + 1) * SR], &want[sec * SR..(sec + 1) * SR]);
+        let d = (db(rms(a)) - db(rms(b))).abs();
+        assert!(d < 4.0, "level changed by {d:.1} dB in second {sec} after an engine swap");
+    }
+    // No click: the largest sample step stays in the range the reference itself produces.
+    let step = |v: &[f32]| v.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(step(&out) < step(&want) * 2.0 + 0.05, "click at an engine swap: step {} vs {}", step(&out), step(&want));
 }

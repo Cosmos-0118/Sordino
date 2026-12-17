@@ -25,14 +25,16 @@ Usage:
         --out TEXT      use the virtual mic whose name contains TEXT
         --file WAV      feed a 48 kHz WAV instead of the microphone
         --seconds N     duration (default 8)
-        --no-denoise --no-gate --no-agc --engine rnnoise|dpdfnet2|dpdfnet8
-  sordino.exe --process-file IN.wav OUT.wav [--no-denoise] [--no-gate] [--agc] [--hp HZ] [--engine rnnoise|dpdfnet2|dpdfnet8]
+        --no-denoise --no-gate --no-agc --no-adapt
+        --engine auto|deepfilter3|dpdfnet2|dpdfnet8|rnnoise   (default auto: smart CPU & quality)
+  sordino.exe --process-file IN.wav OUT.wav [--no-denoise] [--no-gate] [--agc] [--hp HZ]
+        [--engine auto|deepfilter3|dpdfnet2|dpdfnet8|rnnoise]
 ";
 
-fn parse_engine(args: &[String]) -> anyhow::Result<dsp::Engine> {
+fn parse_engine(args: &[String]) -> anyhow::Result<dsp::EngineMode> {
     match arg_value(args, "--engine") {
-        None => Ok(dsp::Engine::Dpdfnet8),
-        Some(n) => dsp::Engine::from_name(n).ok_or_else(|| anyhow::anyhow!("unknown engine '{n}' (rnnoise, dpdfnet2, dpdfnet8)")),
+        None => Ok(dsp::EngineMode::Auto),
+        Some(n) => dsp::EngineMode::from_name(n).ok_or_else(|| anyhow::anyhow!("unknown engine '{n}' (auto, deepfilter3, dpdfnet2, dpdfnet8, rnnoise)")),
     }
 }
 
@@ -102,7 +104,8 @@ fn main() -> anyhow::Result<()> {
         }
         let params = dsp::Params::new(!has("--no-denoise"), hp > 0.0, true, has("--agc"));
         params.gate.store(!has("--no-gate"), Relaxed);
-        let engine = parse_engine(&args)?;
+        // Offline there is no CPU budget to protect: "auto" means the best installed engine.
+        let engine = parse_engine(&args)?.offline_engine();
         wavio::write_mono_48k(Path::new(out), &dsp::process_buffer_engine(params, &input, hp, engine))?;
         return Ok(());
     }
@@ -125,6 +128,8 @@ fn main() -> anyhow::Result<()> {
         return restore_default();
     }
     if has("--selftest") {
+        // Same process settings as the tray app, so a self-test measures what users get.
+        sordino::power::disable_power_throttling();
         let _ = wasapi::initialize_mta();
         return selftest(&args);
     }
@@ -176,18 +181,35 @@ fn selftest(args: &[String]) -> anyhow::Result<()> {
         None => None,
     };
     let secs: u64 = arg_value(args, "--seconds").and_then(|v| v.parse().ok()).unwrap_or(8);
+    let mode = parse_engine(args)?;
+    println!("engine : {}{}", mode.name(), if has("--no-adapt") { " (CPU protection off)" } else { "" });
     let pipe = Pipeline::start(Config {
         input_id: mic.map(|d| d.id),
         output_id: out.id,
         params,
-        engine: parse_engine(args)?,
+        engine: mode,
+        adaptive_cpu: !has("--no-adapt"),
         source_samples: source,
     })
     .map_err(|e| anyhow::anyhow!(e))?;
     for t in 1..=secs {
         std::thread::sleep(Duration::from_secs(1));
         let (under, over) = pipe.ring_stats();
-        println!("t={t} peak={:.4} under={under} over={over} fill={:.0}ms error={}", pipe.take_peak(), pipe.ring_fill_ms(), pipe.error().unwrap_or_else(|| "-".into()));
+        let (dsp_us, slow) = pipe.dsp_timing();
+        println!(
+            "t={t} peak={:.4} under={under} over={over} fill={:.0}ms target_ms={:.0} dsp_us={dsp_us} slow={slow} raw_drop={} disc={} cpu={:.0}% noise={:.0}dBFS({}) engine={}{} error={}",
+            pipe.take_peak(),
+            pipe.ring_fill_ms(),
+            pipe.ring_target_ms(),
+            pipe.raw_dropped(),
+            pipe.discontinuities(),
+            pipe.sys_cpu() * 100.0,
+            pipe.ambient_db(),
+            pipe.acoustic().label(),
+            pipe.active_engine().name(),
+            if pipe.cpu_limited() { "(high-cpu)" } else { "" },
+            pipe.error().unwrap_or_else(|| "-".into())
+        );
     }
     pipe.stop();
     Ok(())

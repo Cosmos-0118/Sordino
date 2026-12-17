@@ -1,4 +1,6 @@
+pub mod adaptive;
 pub mod app;
+pub mod deepfilter;
 pub mod defaultmic;
 pub mod devices;
 pub mod dpdfnet;

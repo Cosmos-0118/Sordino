@@ -5,7 +5,12 @@
 //! burst into latency that never goes away, and "fixes" long-term drift by cutting audio (clicks)
 //! or inserting silence (dropouts). Instead the read side is a servo: it measures the smoothed fill
 //! level and plays back a hair faster or slower (at most 0.3 %, cubic-interpolated) so the latency
-//! glides back to [`TARGET_MS`] without a single audible discontinuity.
+//! glides back to the target cushion without a single audible discontinuity.
+//!
+//! The cushion itself is adaptive: it idles at [`TARGET_MS`] (35 ms) and grows by 10-15 ms (up to
+//! [`MAX_TARGET_MS`]) whenever the buffer underruns or the DSP thread reports jitter, then relaxes
+//! back after 30 s of glitch-free playback. A busy game costs a little latency; a quiet machine
+//! gets the low latency back.
 //!
 //! Two extra mechanisms keep latency from piling up over days of uptime:
 //! * while only digital silence is queued (the gate is closed) the read position is re-centred
@@ -13,15 +18,26 @@
 //! * hard cuts remain only as a last resort for stalls longer than [`MAX_FILL_MS`], and an
 //!   underrun fades out and back in rather than clicking.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// Latency the servo steers the buffer towards. Leaves headroom for WASAPI render wake-ups that ask
-/// for 20-30 ms (960..1440 frames) at once.
+/// Latency the servo steers the buffer towards when things are calm. Leaves headroom for WASAPI
+/// render wake-ups that ask for 20-30 ms (960..1440 frames) at once.
 const TARGET_MS: f64 = 35.0;
-/// After an underrun, playback resumes once this much audio is queued (the servo refills the rest).
-const REPRIME_MS: f64 = 25.0;
+/// Largest cushion the adaptive logic grows to.
+const MAX_TARGET_MS: f64 = 65.0;
+/// Growth of the cushion after an underrun / after a jitter report from the DSP thread.
+const EXPAND_UNDERRUN_MS: f64 = 15.0;
+const EXPAND_JITTER_MS: f64 = 10.0;
+/// Glitch-free playback (seconds of audio) after which the cushion starts shrinking back ...
+const RELAX_AFTER_S: f64 = 30.0;
+/// ... at this rate (milliseconds of cushion per second of playback).
+const RELAX_MS_PER_S: f64 = 2.0;
+/// After an underrun, playback resumes once the cushion minus this much (but at least
+/// [`MIN_REPRIME_MS`]) is queued; the servo refills the rest.
+const REPRIME_BELOW_TARGET_MS: f64 = 10.0;
+const MIN_REPRIME_MS: f64 = 25.0;
 /// Beyond this much queued audio (a real stall) the oldest audio is dropped outright.
 const MAX_FILL_MS: f64 = 120.0;
 /// Largest playback-rate correction: 0.3 % is imperceptible (about 0.05 semitone) yet still absorbs
@@ -36,6 +52,11 @@ const FADE: usize = 96;
 /// A silent re-centre only happens when the fill is off target by more than this (5 ms at 48 kHz).
 const RECENTER_SLACK: f64 = 240.0;
 
+/// Fill level (ms) at which playback resumes after an underrun, for a given cushion (ms).
+fn reprime_ms(target_ms: f64) -> f64 {
+    (target_ms - REPRIME_BELOW_TARGET_MS).max(MIN_REPRIME_MS)
+}
+
 struct Inner {
     buf: Vec<f32>,
     /// Total samples ever written.
@@ -49,13 +70,24 @@ struct Inner {
     fill_avg: f64,
     /// Number of consecutive exact-zero samples at the write head.
     silent_run: usize,
+    /// The adaptive cushion, in samples.
+    target: f64,
+    /// Fill (samples) at which playback resumes after the last underrun: derived from the cushion as
+    /// it was *before* that underrun grew it, so the dropout ends as soon as possible and the servo
+    /// then builds the larger cushion while playing.
+    reprime: f64,
+    /// Samples played so far (the clock of the glitch-free timer).
+    played: u64,
+    /// `played` when the cushion was last expanded.
+    last_glitch: u64,
 }
 
 pub struct RingBuffer {
     inner: Mutex<Inner>,
     sr: f64,
-    target: f64,
-    reprime: f64,
+    /// Idle cushion in samples.
+    base_target: f64,
+    max_target: f64,
     max_fill: f64,
     epoch: Instant,
     last_write_ms: AtomicU64,
@@ -63,12 +95,15 @@ pub struct RingBuffer {
     underruns: AtomicU64,
     overflows: AtomicU64,
     recenters: AtomicU64,
+    /// Jitter reports from the DSP thread not yet applied by the reader.
+    jitter: AtomicU32,
 }
 
 impl RingBuffer {
     pub fn new(sample_rate: u32) -> Self {
         let sr = sample_rate as f64;
         let cap = (sr * 0.5) as usize;
+        let base_target = sr * TARGET_MS / 1000.0;
         Self {
             inner: Mutex::new(Inner {
                 buf: vec![0.0; cap],
@@ -79,10 +114,14 @@ impl RingBuffer {
                 fade_in: false,
                 fill_avg: 0.0,
                 silent_run: 0,
+                target: base_target,
+                reprime: sr * reprime_ms(TARGET_MS) / 1000.0,
+                played: 0,
+                last_glitch: 0,
             }),
             sr,
-            target: sr * TARGET_MS / 1000.0,
-            reprime: sr * REPRIME_MS / 1000.0,
+            base_target,
+            max_target: sr * MAX_TARGET_MS / 1000.0,
             max_fill: sr * MAX_FILL_MS / 1000.0,
             epoch: Instant::now(),
             last_write_ms: AtomicU64::new(0),
@@ -90,11 +129,24 @@ impl RingBuffer {
             underruns: AtomicU64::new(0),
             overflows: AtomicU64::new(0),
             recenters: AtomicU64::new(0),
+            jitter: AtomicU32::new(0),
         }
     }
 
     fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Grows the cushion by `ms` (up to the maximum) and restarts the glitch-free timer.
+    fn expand(&self, g: &mut Inner, ms: f64) {
+        g.target = (g.target + self.sr * ms / 1000.0).min(self.max_target);
+        g.last_glitch = g.played;
+    }
+
+    /// The DSP thread fell behind (a slow frame, dropped audio): the render side should keep a
+    /// bigger cushion for a while. Lock-free; applied on the next `read`.
+    pub fn note_jitter(&self) {
+        self.jitter.fetch_add(1, Relaxed);
     }
 
     /// Appends audio; digital silence is detected by scanning the block.
@@ -123,19 +175,19 @@ impl RingBuffer {
             // A stall long enough that catching up by rate trimming would take seconds: skip ahead.
             // The smoothed fill must follow, otherwise it keeps pinning the servo at full trim and
             // the cushion starves into a secondary underrun.
-            g.pos = g.w as f64 - self.target;
-            g.fill_avg = self.target;
+            g.pos = g.w as f64 - g.target;
+            g.fill_avg = g.target;
             g.fade_in = true;
             self.overflows.fetch_add(1, Relaxed);
-        } else if g.primed && is_silent && (fill - self.target).abs() > RECENTER_SLACK {
+        } else if g.primed && is_silent && (fill - g.target).abs() > RECENTER_SLACK {
             // Only zeros are queued (and the region we jump over is zeros too), so moving the read
             // position is inaudible: no click, no pitch change. Needs every sample between the new
             // and old position, plus the interpolator's lookahead, to be silent.
-            let lo = (g.w as f64 - self.target).min(g.pos);
+            let lo = (g.w as f64 - g.target).min(g.pos);
             let span = g.w as f64 - lo + 4.0;
             if g.silent_run as f64 >= span {
-                g.pos = g.w as f64 - self.target;
-                g.fill_avg = self.target;
+                g.pos = g.w as f64 - g.target;
+                g.fill_avg = g.target;
                 self.recenters.fetch_add(1, Relaxed);
             }
         }
@@ -147,10 +199,14 @@ impl RingBuffer {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let g = &mut *g;
         let n = out.len();
+
+        if self.jitter.swap(0, Relaxed) > 0 {
+            self.expand(g, EXPAND_JITTER_MS);
+        }
         let fill = g.w as f64 - g.pos;
 
         if !g.primed {
-            let base = if g.ever_primed { self.reprime } else { self.target };
+            let base = if g.ever_primed { g.reprime } else { g.target };
             // Always wait for at least a block and a half so the next read cannot underrun at once.
             if fill < base.max(n as f64 * 1.5 + 4.0) {
                 out.fill(0.0);
@@ -164,7 +220,7 @@ impl RingBuffer {
 
         // Servo: queued audio above target -> play slightly faster, below -> slightly slower.
         g.fill_avg += (fill - g.fill_avg) * FILL_ALPHA;
-        let trim = ((g.fill_avg - self.target) / (self.sr * SERVO_SECS)).clamp(-MAX_TRIM, MAX_TRIM);
+        let trim = ((g.fill_avg - g.target) / (self.sr * SERVO_SECS)).clamp(-MAX_TRIM, MAX_TRIM);
         let step = 1.0 + trim;
 
         let cap = g.buf.len();
@@ -182,15 +238,23 @@ impl RingBuffer {
             g.pos += step;
             produced += 1;
         }
+        g.played += produced as u64;
 
         if produced < n {
             self.underruns.fetch_add(1, Relaxed);
             g.primed = false;
+            g.reprime = self.sr * reprime_ms(g.target / self.sr * 1000.0) / 1000.0;
+            self.expand(g, EXPAND_UNDERRUN_MS);
             let m = produced.min(FADE);
             for k in 0..m {
                 out[produced - m + k] *= 1.0 - (k + 1) as f32 / m as f32;
             }
             out[produced..].fill(0.0);
+        } else if g.target > self.base_target && (g.played - g.last_glitch) as f64 >= RELAX_AFTER_S * self.sr {
+            // Glitch-free for long enough: hand the latency back, smoothly (the servo follows, and a
+            // closed-gate re-centre removes the rest unheard).
+            let give_back = self.sr * RELAX_MS_PER_S / 1000.0 * (produced as f64 / self.sr);
+            g.target = (g.target - give_back).max(self.base_target);
         }
         if g.fade_in && produced > 0 {
             for (k, o) in out.iter_mut().take(FADE.min(produced)).enumerate() {
@@ -224,6 +288,12 @@ impl RingBuffer {
     pub fn fill_ms(&self) -> f32 {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.primed { (g.fill_avg / self.sr * 1000.0) as f32 } else { 0.0 }
+    }
+
+    /// The cushion the buffer currently steers towards, in milliseconds (35..=65).
+    pub fn target_ms(&self) -> f32 {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.target / self.sr * 1000.0) as f32
     }
 }
 
@@ -443,5 +513,102 @@ mod tests {
         let max_step = all[FADE * 2..].windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0f32, f32::max);
         let slope = 0.5 * std::f32::consts::TAU * 440.0 / 48_000.0;
         assert!(max_step < slope * 1.1, "discontinuity: step {max_step} vs tone slope {slope}");
+    }
+
+    /// Forces one underrun on a primed buffer: a read that wants more than is queued.
+    fn force_underrun(rb: &RingBuffer) {
+        rb.write(&vec![0.3; 4500]); // enough to (re)prime for a 2400-sample read
+        let mut o = vec![0.0f32; 2400];
+        rb.read(&mut o); // primes (if needed) and plays 2400
+        rb.read(&mut o); // only ~600 left: underrun
+    }
+
+    #[test]
+    fn cushion_idles_at_35_ms_and_expands_on_underruns_up_to_65() {
+        let rb = RingBuffer::new(48_000);
+        run(&rb, 100, 0, 0);
+        assert!((rb.target_ms() - 35.0).abs() < 1e-3, "idle cushion {}", rb.target_ms());
+        force_underrun(&rb);
+        assert_eq!(rb.stats().0, 1);
+        assert!((rb.target_ms() - 50.0).abs() < 0.01, "one underrun should add 15 ms, got {}", rb.target_ms());
+        force_underrun(&rb);
+        force_underrun(&rb);
+        force_underrun(&rb);
+        assert!((rb.target_ms() - 65.0).abs() < 0.01, "cushion must cap at 65 ms, got {}", rb.target_ms());
+    }
+
+    #[test]
+    fn jitter_reports_expand_the_cushion_by_10_ms() {
+        let rb = RingBuffer::new(48_000);
+        run(&rb, 50, 0, 0);
+        rb.note_jitter();
+        run(&rb, 1, 0, 0); // applied by the reader
+        assert!((rb.target_ms() - 45.0).abs() < 0.01, "got {}", rb.target_ms());
+        // Several reports between two reads count once per read, not once per report.
+        for _ in 0..5 {
+            rb.note_jitter();
+        }
+        run(&rb, 1, 0, 0);
+        assert!((rb.target_ms() - 55.0).abs() < 0.01, "got {}", rb.target_ms());
+    }
+
+    #[test]
+    fn the_first_dropout_ends_quickly_even_though_the_cushion_grows() {
+        // The re-prime level comes from the cushion as it was before the underrun grew it.
+        assert_eq!(reprime_ms(35.0), 25.0);
+        assert_eq!(reprime_ms(50.0), 40.0);
+        assert_eq!(reprime_ms(65.0), 55.0);
+        assert_eq!(reprime_ms(30.0), 25.0);
+    }
+
+    #[test]
+    fn cushion_relaxes_back_after_30_s_without_glitches() {
+        let rb = RingBuffer::new(48_000);
+        run(&rb, 100, 0, 0);
+        force_underrun(&rb);
+        force_underrun(&rb);
+        assert!(rb.target_ms() > 60.0);
+        let (u0, _) = rb.stats();
+        // 25 s of clean playback: nothing happens yet.
+        run(&rb, 2500, 0, 0);
+        assert!(rb.target_ms() > 60.0, "relaxed after only 25 s: {}", rb.target_ms());
+        // From 30 s on it shrinks smoothly (2 ms/s) ...
+        run(&rb, 1000, 0, 0); // 35 s
+        let mid = rb.target_ms();
+        assert!(mid < 60.0 && mid > 35.0, "should be mid-way after 35 s, got {mid}");
+        // ... and is back at 35 ms after another 20 s, with the fill following and no glitch.
+        run(&rb, 6000, 0, 0);
+        assert!((rb.target_ms() - 35.0).abs() < 0.01, "got {}", rb.target_ms());
+        assert!((rb.fill_ms() - 35.0).abs() < 6.0, "fill {} did not follow the cushion", rb.fill_ms());
+        assert_eq!(rb.stats().0, u0, "relaxing must not cause underruns");
+    }
+
+    #[test]
+    fn a_new_glitch_restarts_the_relax_timer() {
+        let rb = RingBuffer::new(48_000);
+        run(&rb, 100, 0, 0);
+        force_underrun(&rb);
+        run(&rb, 2900, 0, 0); // 29 s
+        force_underrun(&rb); // back to 65 ms, timer restarted
+        run(&rb, 2900, 0, 0); // another 29 s: still not relaxing
+        assert!((rb.target_ms() - 65.0).abs() < 0.01, "got {}", rb.target_ms());
+    }
+
+    #[test]
+    fn silent_recentre_follows_a_relaxed_cushion() {
+        let rb = RingBuffer::new(48_000);
+        run(&rb, 100, 0, 0);
+        rb.note_jitter();
+        rb.note_jitter();
+        run(&rb, 1, 0, 0);
+        assert!(rb.target_ms() > 40.0);
+        // Pure silence while the cushion is above the idle level: the buffer can re-centre inaudibly.
+        let mut out = vec![0.0f32; BLOCK];
+        for _ in 0..4500 {
+            rb.write_with_silence(&vec![0.0; BLOCK], true);
+            rb.read(&mut out);
+        }
+        assert!((rb.target_ms() - 35.0).abs() < 0.01);
+        assert!((rb.fill_ms() - 35.0).abs() < 1.5, "fill {}", rb.fill_ms());
     }
 }

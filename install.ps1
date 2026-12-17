@@ -6,8 +6,9 @@
 #   1. Installs the VB-CABLE virtual audio driver (the "virtual mic"), if missing.
 #      It is downloaded from vb-audio.com and checked against a pinned SHA-256.
 #   2. Downloads the latest Sordino release (or builds from source with SORDINO_FROM_SOURCE=1).
-#   3. Lets you choose which DPDFNet voice models to download (checked against SHA-256) into
-#      %LOCALAPPDATA%\Sordino\models. Set SORDINO_MODELS=dpdfnet8,dpdfnet2 | all | none to skip the prompt.
+#   3. Lets you choose which voice models (DPDFNet-8, DPDFNet-2, DeepFilterNet3) to download (checked against SHA-256)
+#      into %LOCALAPPDATA%\Sordino\models. Sordino's Auto mode switches between the ones you install, so more is
+#      smarter. Set SORDINO_MODELS=dpdfnet8,dpdfnet2,deepfilter3 | all | none to skip the prompt.
 #   4. Closes any running copy, installs Sordino into %LOCALAPPDATA%\Sordino, adds a Start Menu shortcut and starts it.
 #      An older install under the pre-rename name (ClearVox) is closed, its settings and models are kept, and the rest is removed.
 #
@@ -32,8 +33,8 @@ $CableUrl = 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.
 $CableSha256 = 'BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90'
 
 # Voice models are published once under their own release (models.yml), not with every app release.
-# Bump this when new or changed models are published (models-v2, ...).
-$ModelsTag = 'models-v1'
+# Bump this when new or changed models are published (models-v3, ...).
+$ModelsTag = 'models-v2'
 
 function Step($m) { Write-Host "`n==> $m" -ForegroundColor White }
 function Ok($m)   { Write-Host "[ok] $m" -ForegroundColor Green }
@@ -151,12 +152,13 @@ try {
     if (-not (Test-Path $localExe)) { Die 'sordino.exe was not found after download/build.' }
 
     # ---------- 2b. voice models ----------
-    # RNNoise is built into sordino.exe. The DPDFNet models are separate files you choose here;
+    # RNNoise is built into sordino.exe. The neural models are separate files you choose here;
     # they go to %LOCALAPPDATA%\Sordino\models and the tray menu lists the ones that are installed.
     Step 'Voice models'
     $Catalog = @(
-        @{ Id = 'dpdfnet8'; File = 'dpdfnet8_48khz_hr.onnx'; Name = 'DPDFNet-8'; Note = 'best quality, about half a CPU core'; MB = 14 },
-        @{ Id = 'dpdfnet2'; File = 'dpdfnet2_48khz_hr.onnx'; Name = 'DPDFNet-2'; Note = 'lighter on CPU, slightly less clean'; MB = 10 }
+        @{ Id = 'dpdfnet8'; File = 'dpdfnet8_48khz_hr.onnx'; Name = 'DPDFNet-8'; Note = 'maximum quality for loud rooms, about a third of a CPU core'; MB = 14 },
+        @{ Id = 'dpdfnet2'; File = 'dpdfnet2_48khz_hr.onnx'; Name = 'DPDFNet-2'; Note = 'balanced, about a tenth of a CPU core'; MB = 10 },
+        @{ Id = 'deepfilter3'; File = 'DeepFilterNet3_onnx.tar.gz'; Name = 'DeepFilterNet3'; Note = 'ultra-light, about 5% of a CPU core'; MB = 8 }
     )
     $ModelDir = Join-Path $InstallDir 'models'
     $modelsBase = "https://github.com/$Repo/releases/download/$ModelsTag"
@@ -164,17 +166,18 @@ try {
     $legacyModels = Join-Path $LegacyInstallDir 'models'
     if (Test-Path $legacyModels) {
         New-Item -ItemType Directory -Force $ModelDir | Out-Null
-        Get-ChildItem $legacyModels -Filter *.onnx -ErrorAction SilentlyContinue |
-            Where-Object { -not (Test-Path (Join-Path $ModelDir $_.Name)) } | Copy-Item -Destination $ModelDir -Force
+        Get-ChildItem $legacyModels -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '\.(onnx|tar\.gz)$' -and -not (Test-Path (Join-Path $ModelDir $_.Name)) } | Copy-Item -Destination $ModelDir -Force
     }
     $have = @($Catalog | Where-Object { Test-Path (Join-Path $ModelDir $_.File) } | ForEach-Object { $_.Id })
 
-    # Selection: SORDINO_MODELS="dpdfnet8,dpdfnet2" | "all" | "none" skips the prompt (for scripts/CI).
+    # Selection: SORDINO_MODELS="dpdfnet8,dpdfnet2,deepfilter3" | "all" | "none" skips the prompt (for scripts/CI).
     $choice = $null
     if ($env:SORDINO_MODELS) {
         $choice = $env:SORDINO_MODELS.Trim().ToLower()
     } elseif ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
-        Write-Host 'Choose which voice models to install (RNNoise, a small basic one, is always included):'
+        Write-Host 'Choose which voice models to install (RNNoise, a small basic one, is always included).'
+        Write-Host 'Auto mode switches between the models you install to suit your CPU load and room noise:'
         for ($i = 0; $i -lt $Catalog.Count; $i++) {
             $m = $Catalog[$i]
             $tag = if ($have -contains $m.Id) { ' [installed]' } else { '' }
@@ -218,7 +221,7 @@ try {
             Warn "Skipped $($m.Name): $($_.Exception.Message). Run the installer again to retry."
         }
     }
-    if ($picked.Count -eq 0 -and $have.Count -eq 0) { Warn 'No DPDFNet model selected: Sordino will use RNNoise only. Re-run the installer to add more.' }
+    if ($picked.Count -eq 0 -and $have.Count -eq 0) { Warn 'No neural voice model selected: Sordino will use RNNoise only. Re-run the installer to add more.' }
 
     # ---------- 3. install ----------
     Step 'Installing'
@@ -257,7 +260,7 @@ try {
     }
     Copy-Item $localExe $installedExe -Force
     if ((Get-FileHash $localExe -Algorithm SHA256).Hash -ne (Get-FileHash $installedExe -Algorithm SHA256).Hash) { Die 'The installed sordino.exe does not match the download.' }
-    $newModels = @(Get-ChildItem $stageModels -Filter *.onnx -ErrorAction SilentlyContinue)
+    $newModels = @(Get-ChildItem $stageModels -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.(onnx|tar\.gz)$' })
     if ($newModels.Count -gt 0) {
         New-Item -ItemType Directory -Force $ModelDir | Out-Null
         $newModels | Copy-Item -Destination $ModelDir -Force

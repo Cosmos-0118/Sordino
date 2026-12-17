@@ -4,7 +4,10 @@
 //! Three threads, so a slow neural-network frame can never make WASAPI drop microphone audio:
 //! * `sordino-capture` only drains WASAPI (generous 100 ms buffer), downmixes and queues raw mono
 //!   audio; it never allocates in its hot loop and never runs the model.
-//! * `sordino-dsp` pulls queued audio, runs the [`Chain`] and writes the ring buffer.
+//! * `sordino-dsp` pulls queued audio one 10 ms frame at a time, runs the [`Chain`] and writes the
+//!   ring buffer after every frame. It also hosts the adaptive governor: every 250 ms it looks at the
+//!   system CPU, its own frame times and the room noise and, when another engine is called for, has a
+//!   short-lived `sordino-prep` thread build it so this thread never blocks on a model load.
 //! * `sordino-render` pulls from the ring buffer into the virtual cable.
 //!
 //! Feedback guard (mirrors the macOS app): the output endpoint is resolved by its stable ID and must
@@ -12,11 +15,12 @@
 //! processed audio is never sent to a real speaker, and the pipeline never falls back to the default
 //! playback device.
 
+use crate::adaptive::{AcousticLevel, Controller, Mode, PressureTracker, Snapshot};
 use crate::devices::is_virtual_name;
-use crate::dsp::{self, Chain, Params, SAMPLE_RATE};
+use crate::dsp::{self, Chain, Engine, EngineMode, Params, FRAME, SAMPLE_RATE};
+use crate::power::CpuMonitor;
 use crate::ring::RingBuffer;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::{Relaxed, Release}};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -28,65 +32,109 @@ pub struct Config {
     /// Endpoint ID of the virtual cable playback side (required).
     pub output_id: String,
     pub params: Arc<Params>,
-    pub engine: dsp::Engine,
+    /// Smart auto-adaptation across the installed neural engines, or one pinned engine.
+    pub engine: EngineMode,
+    /// Protect a pinned heavy engine from CPU starvation by stepping it down (and back up).
+    pub adaptive_cpu: bool,
     /// Test hook: feed this audio (48 kHz mono) instead of capturing a microphone.
     pub source_samples: Option<Arc<Vec<f32>>>,
 }
 
 /// Most raw (pre-DSP) audio kept between capture and the DSP thread. If the DSP thread stalls the
-/// oldest audio is dropped instead of letting a backlog snowball into latency.
-const RAW_MAX_MS: usize = 120;
+/// oldest audio is dropped, a whole frame at a time, instead of letting a backlog snowball into
+/// latency.
+const RAW_MAX_MS: usize = 80;
 /// Capture buffer: draining on every event adds no latency in WASAPI shared mode, while a deep
 /// buffer rides out 20-50 ms game / DPC spikes without kernel-side drops.
 const CAPTURE_BUFFER_HNS: i64 = 1_000_000;
+/// Render buffer floor: 30 ms, enough to ride out a late wake-up of the render thread.
+const RENDER_BUFFER_HNS: i64 = 300_000;
 /// A DSP frame (10 ms of audio) that takes longer than this is counted as slow.
-const SLOW_FRAME_US: u32 = 8_000;
+const SLOW_FRAME_US: u32 = 7_000;
 /// Block length when waiting on a WASAPI event or the DSP queue; bounds shutdown latency.
 const WAIT_MS: u32 = 100;
 /// Audio quieter than this peak (about -60 dBFS) counts as "the user is silent".
 const QUIET_PEAK: f32 = 1e-3;
 
-/// Bounded single-producer/single-consumer queue of raw mono samples.
+/// Samples queued between capture and DSP: a fixed ring behind a mutex that is only held for a
+/// memcpy of a few hundred samples. Single producer (capture), single consumer (DSP).
+struct RawState {
+    buf: Vec<f32>,
+    head: usize,
+    len: usize,
+}
+
 struct RawQueue {
-    q: Mutex<VecDeque<f32>>,
+    q: Mutex<RawState>,
     cv: Condvar,
+    /// Capacity in samples: a whole number of frames.
     cap: usize,
     /// Times the queue overflowed and the oldest audio was discarded.
     dropped: AtomicU64,
+    /// Whole frames discarded in total.
+    dropped_frames: AtomicU64,
 }
 
 impl RawQueue {
     fn new(sample_rate: u32) -> Self {
-        let cap = sample_rate as usize * RAW_MAX_MS / 1000;
-        // Room for a full WASAPI burst on top of the cap so `push` never reallocates.
-        Self { q: Mutex::new(VecDeque::with_capacity(cap + sample_rate as usize / 4)), cv: Condvar::new(), cap, dropped: AtomicU64::new(0) }
+        let cap = ((sample_rate as usize * RAW_MAX_MS / 1000) / FRAME).max(1) * FRAME;
+        Self {
+            q: Mutex::new(RawState { buf: vec![0.0; cap], head: 0, len: 0 }),
+            cv: Condvar::new(),
+            cap,
+            dropped: AtomicU64::new(0),
+            dropped_frames: AtomicU64::new(0),
+        }
     }
 
+    /// Queues `data`. If that would exceed the cap, whole [`FRAME`]-sized chunks are dropped from the
+    /// oldest end: the consumer always takes whole frames, so the stream keeps its frame alignment
+    /// (the STFT sees a clean jump, not a torn frame) and no time is wasted on stale audio.
     fn push(&self, data: &[f32]) {
         {
-            let mut q = self.q.lock().unwrap_or_else(|e| e.into_inner());
-            q.extend(data.iter().copied());
-            if q.len() > self.cap {
-                let excess = q.len() - self.cap;
-                q.drain(..excess);
+            let mut s = self.q.lock().unwrap_or_else(|e| e.into_inner());
+            let mut data = data;
+            let total = s.len + data.len();
+            if total > self.cap {
+                let excess = total - self.cap;
+                let drop = (excess.div_ceil(FRAME) * FRAME).min(total / FRAME * FRAME);
+                let from_queue = drop.min(s.len);
+                s.head = (s.head + from_queue) % self.cap;
+                s.len -= from_queue;
+                data = &data[drop - from_queue..];
                 self.dropped.fetch_add(1, Relaxed);
+                self.dropped_frames.fetch_add((drop / FRAME) as u64, Relaxed);
             }
+            let start = (s.head + s.len) % self.cap;
+            let first = data.len().min(self.cap - start);
+            s.buf[start..start + first].copy_from_slice(&data[..first]);
+            s.buf[..data.len() - first].copy_from_slice(&data[first..]);
+            s.len += data.len();
         }
         self.cv.notify_one();
     }
 
-    /// Moves everything queued into `out` (appending). Waits up to `timeout` for audio; returns
-    /// whether anything was received.
-    fn pop_all(&self, out: &mut Vec<f32>, timeout: Duration, stop: &AtomicBool) -> bool {
-        let mut q = self.q.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() && !stop.load(Relaxed) {
-            q = self.cv.wait_timeout_while(q, timeout, |q| q.is_empty() && !stop.load(Relaxed)).unwrap_or_else(|e| e.into_inner()).0;
+    /// Takes the oldest whole frame. Waits up to `timeout` for one; returns whether it got one.
+    fn pop_frame(&self, out: &mut [f32; FRAME], timeout: Duration, stop: &AtomicBool) -> bool {
+        let mut s = self.q.lock().unwrap_or_else(|e| e.into_inner());
+        if s.len < FRAME && !stop.load(Relaxed) {
+            s = self.cv.wait_timeout_while(s, timeout, |s| s.len < FRAME && !stop.load(Relaxed)).unwrap_or_else(|e| e.into_inner()).0;
         }
-        if q.is_empty() {
+        if s.len < FRAME {
             return false;
         }
-        out.extend(q.drain(..));
+        let first = FRAME.min(self.cap - s.head);
+        out[..first].copy_from_slice(&s.buf[s.head..s.head + first]);
+        out[first..].copy_from_slice(&s.buf[..FRAME - first]);
+        s.head = (s.head + FRAME) % self.cap;
+        s.len -= FRAME;
         true
+    }
+
+    /// Samples currently queued.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.q.lock().unwrap_or_else(|e| e.into_inner()).len
     }
 
     fn wake(&self) {
@@ -103,7 +151,8 @@ pub struct Shared {
     error: Mutex<Option<String>>,
     ring: RingBuffer,
     raw: RawQueue,
-    /// WASAPI capture buffers flagged `DATA_DISCONTINUITY` (audio lost between reads).
+    /// WASAPI capture buffers flagged `DATA_DISCONTINUITY` (audio lost between reads): a real
+    /// hardware / driver glitch.
     discontinuities: AtomicU64,
     /// When capture last delivered audio, in ms since `epoch`.
     last_capture_ms: AtomicU64,
@@ -113,8 +162,18 @@ pub struct Shared {
     dsp_frame_us: AtomicU32,
     /// DSP frames that took longer than [`SLOW_FRAME_US`].
     dsp_slow_frames: AtomicU64,
-    /// The selected denoiser is not what is actually running.
+    /// The selected denoiser is not what is actually running (model failed to load / keeps failing).
     engine_degraded: AtomicBool,
+    // --- adaptive governor telemetry (written by the DSP thread) ---
+    sys_cpu_bits: AtomicU32,
+    acoustic: AtomicU8,
+    ambient_db_bits: AtomicU32,
+    active_engine: AtomicU8,
+    cpu_limited: AtomicBool,
+    // --- governor control (written by the UI) ---
+    /// 0 = auto, otherwise 1 + the pinned engine.
+    mode_code: AtomicU8,
+    protect: AtomicBool,
 }
 
 impl Shared {
@@ -133,6 +192,13 @@ impl Shared {
             dsp_frame_us: AtomicU32::new(0),
             dsp_slow_frames: AtomicU64::new(0),
             engine_degraded: AtomicBool::new(false),
+            sys_cpu_bits: AtomicU32::new(0),
+            acoustic: AtomicU8::new(AcousticLevel::Moderate.to_u8()),
+            ambient_db_bits: AtomicU32::new((-60.0f32).to_bits()),
+            active_engine: AtomicU8::new(Engine::Rnnoise.to_u8()),
+            cpu_limited: AtomicBool::new(false),
+            mode_code: AtomicU8::new(0),
+            protect: AtomicBool::new(true),
         }
     }
 
@@ -154,6 +220,17 @@ impl Shared {
         self.request_stop();
     }
 
+    /// Real hardware / driver glitches (capture discontinuities).
+    fn hardware_glitches(&self) -> u64 {
+        self.discontinuities.load(Relaxed)
+    }
+
+    /// CPU / DSP-induced glitches: ring underruns and overflows, dropped raw audio, slow frames.
+    fn dsp_glitches(&self) -> u64 {
+        let (u, o) = self.ring.stats();
+        u + o + self.raw.dropped.load(Relaxed) + self.dsp_slow_frames.load(Relaxed)
+    }
+
     /// Publishes a chunk the DSP just produced: ring buffer, level meter and health counters.
     fn publish(&self, processed: &[f32], degraded: bool, frames: usize, elapsed: Duration) {
         let peak = processed.iter().fold(0.0f32, |m, s| m.max(s.abs()));
@@ -170,6 +247,8 @@ impl Shared {
             self.dsp_frame_us.store(prev + (per_frame.saturating_sub(prev) >> 3) - (prev.saturating_sub(per_frame) >> 3), Relaxed);
             if per_frame > SLOW_FRAME_US {
                 self.dsp_slow_frames.fetch_add(1, Relaxed);
+                // A late frame means the render side may run dry: keep a bigger cushion for a while.
+                self.ring.note_jitter();
             }
         }
         self.flowing.store(true, Release);
@@ -207,13 +286,13 @@ impl Pipeline {
         // (cold disk, busy CPU) that can take several seconds.
         {
             let (sh, tx) = (shared.clone(), tx.clone());
-            let (params, src, engine) = (cfg.params.clone(), cfg.source_samples.clone(), cfg.engine);
+            let (params, src, mode, protect) = (cfg.params.clone(), cfg.source_samples.clone(), cfg.engine, cfg.adaptive_cpu);
             threads.push(
                 thread::Builder::new()
                     .name("sordino-dsp".into())
                     .spawn(move || match src {
-                        Some(samples) => file_source_thread(sh, samples, params, engine, tx),
-                        None => dsp_thread(sh, params, engine, tx),
+                        Some(samples) => file_source_thread(sh, samples, params, mode, protect, tx),
+                        None => dsp_thread(sh, params, mode, protect, tx),
                     })
                     .unwrap(),
             );
@@ -263,6 +342,11 @@ impl Pipeline {
         self.shared.ring.fill_ms()
     }
 
+    /// The adaptive jitter cushion the ring steers towards, in ms (35 idle, up to 65).
+    pub fn ring_target_ms(&self) -> f32 {
+        self.shared.ring.target_ms()
+    }
+
     /// (underruns, overflows) of the DSP->render ring buffer.
     pub fn ring_stats(&self) -> (u64, u64) {
         self.shared.ring.stats()
@@ -273,11 +357,22 @@ impl Pipeline {
         self.shared.discontinuities.load(Relaxed)
     }
 
-    /// Every kind of audible glitch so far: underruns, overflows, capture discontinuities and raw
-    /// audio dropped because the DSP thread fell behind. The watchdog watches its growth rate.
-    pub fn glitch_count(&self) -> u64 {
-        let (u, o) = self.ring_stats();
-        u + o + self.discontinuities() + self.shared.raw.dropped.load(Relaxed)
+    /// Raw microphone audio dropped because the DSP thread fell behind (events).
+    pub fn raw_dropped(&self) -> u64 {
+        self.shared.raw.dropped.load(Relaxed)
+    }
+
+    /// Real hardware / driver glitches: WASAPI capture discontinuities. This is what the watchdog
+    /// rebuilds the devices for; CPU-induced glitches are not it (see [`Pipeline::dsp_glitches`]).
+    pub fn hardware_glitches(&self) -> u64 {
+        self.shared.hardware_glitches()
+    }
+
+    /// Glitches caused by CPU pressure: ring underruns / overflows, dropped raw audio and slow DSP
+    /// frames. The adaptive governor and the jitter cushion deal with these; rebuilding the audio
+    /// devices would only make them worse.
+    pub fn dsp_glitches(&self) -> u64 {
+        self.shared.dsp_glitches()
     }
 
     /// Time since the microphone last delivered audio.
@@ -306,6 +401,7 @@ impl Pipeline {
     }
 
     /// True when the selected denoiser isn't what is actually running (model missing or failing).
+    /// An engine the governor chose on purpose is not "degraded".
     pub fn engine_degraded(&self) -> bool {
         self.shared.engine_degraded.load(Relaxed)
     }
@@ -313,6 +409,41 @@ impl Pipeline {
     /// (smoothed microseconds per 10 ms DSP frame, frames that overran their budget).
     pub fn dsp_timing(&self) -> (u32, u64) {
         (self.shared.dsp_frame_us.load(Relaxed), self.shared.dsp_slow_frames.load(Relaxed))
+    }
+
+    /// The engine that is processing audio right now.
+    pub fn active_engine(&self) -> Engine {
+        Engine::from_u8(self.shared.active_engine.load(Relaxed))
+    }
+
+    /// True while the engine is lower than it would be because the CPU is busy.
+    pub fn cpu_limited(&self) -> bool {
+        self.shared.cpu_limited.load(Relaxed)
+    }
+
+    /// System-wide CPU utilisation as seen by the governor (0..=1, smoothed).
+    pub fn sys_cpu(&self) -> f32 {
+        f32::from_bits(self.shared.sys_cpu_bits.load(Relaxed))
+    }
+
+    /// How noisy the room is.
+    pub fn acoustic(&self) -> AcousticLevel {
+        AcousticLevel::from_u8(self.shared.acoustic.load(Relaxed))
+    }
+
+    /// Estimated ambient noise floor in dBFS.
+    pub fn ambient_db(&self) -> f32 {
+        f32::from_bits(self.shared.ambient_db_bits.load(Relaxed))
+    }
+
+    /// Changes the engine selection live (no stream restart): the governor swaps at a quiet moment.
+    pub fn set_engine_mode(&self, mode: EngineMode) {
+        self.shared.mode_code.store(encode_mode(mode), Relaxed);
+    }
+
+    /// Turns the CPU protection of a pinned engine on or off live.
+    pub fn set_adaptive_cpu(&self, on: bool) {
+        self.shared.protect.store(on, Relaxed);
     }
 
     pub fn stop(mut self) {
@@ -524,7 +655,7 @@ fn render_thread(shared: Arc<Shared>, id: String, ready: mpsc::Sender<Result<(),
         let fmt = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE as usize, ch, None);
         let (period, _) = client.get_device_period().map_err(|e| e.to_string())?;
         client
-            .initialize_client(&fmt, Direction::Render, StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: period.max(200_000) }, None)
+            .initialize_client(&fmt, Direction::Render, StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: period.max(RENDER_BUFFER_HNS) }, None)
             .map_err(|e| format!("Couldn't route audio to the virtual mic: {e}"))?;
         let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
         let render = client.get_audiorenderclient().map_err(|e| e.to_string())?;
@@ -669,43 +800,310 @@ fn capture_thread(shared: Arc<Shared>, input: Option<String>, ready: mpsc::Sende
 
 // ---------------------------------------------------------------- DSP
 
-/// Runs the denoising chain on queued microphone audio and feeds the ring buffer.
-fn dsp_thread(shared: Arc<Shared>, params: Arc<Params>, engine: dsp::Engine, ready: mpsc::Sender<Result<(), String>>) {
+/// Encodes an [`EngineMode`] into one byte for the UI -> DSP thread hand-over.
+fn encode_mode(m: EngineMode) -> u8 {
+    match m {
+        EngineMode::Auto => 0,
+        EngineMode::Fixed(e) => 1 + e.to_u8(),
+    }
+}
+
+fn decode_mode(v: u8) -> EngineMode {
+    match v {
+        0 => EngineMode::Auto,
+        n => EngineMode::Fixed(Engine::from_u8(n - 1)),
+    }
+}
+
+/// Interval of the governor's evaluation (the CPU is sampled on every second tick: ~500 ms).
+const GOVERNOR_TICK_S: f64 = 0.25;
+
+/// The OS-facing half of the adaptive governor: samples the machine, feeds the pure
+/// [`Controller`], prepares the next engine on a worker thread and hands it to the chain.
+/// It never blocks the DSP thread: a model load can take a long time the first time.
+struct Governor {
+    ctrl: Controller,
+    cpu: CpuMonitor,
+    pressure: PressureTracker,
+    epoch: Instant,
+    last_update: f64,
+    ticks: u32,
+    sys_cpu: f32,
+    /// Test hook: pretend the machine is this busy.
+    fake_cpu: Option<f32>,
+    /// The engine we are trying to get to, and whether it is urgent.
+    want: Option<(Engine, bool)>,
+    inflight: bool,
+    tx: mpsc::Sender<(Engine, Result<dsp::PreparedDenoiser, String>)>,
+    rx: mpsc::Receiver<(Engine, Result<dsp::PreparedDenoiser, String>)>,
+    last_raw_dropped: u64,
+}
+
+impl Governor {
+    fn new(mode: EngineMode, protect: bool, sys_cpu: f32, shared: &Shared) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let g = Governor {
+            ctrl: Controller::new(to_mode(mode), protect, Controller::avail_from_models(), sys_cpu),
+            cpu: CpuMonitor::new(),
+            pressure: PressureTracker::new(),
+            epoch: Instant::now(),
+            last_update: 0.0,
+            ticks: 0,
+            sys_cpu,
+            fake_cpu: None,
+            want: None,
+            inflight: false,
+            tx,
+            rx,
+            last_raw_dropped: 0,
+        };
+        shared.mode_code.store(encode_mode(mode), Relaxed);
+        shared.protect.store(protect, Relaxed);
+        g
+    }
+
+    /// The engine the chain should start with.
+    fn start_engine(&self) -> Engine {
+        self.ctrl.current()
+    }
+
+    fn tick(&mut self, shared: &Shared, chain: &mut Chain) {
+        let now = self.epoch.elapsed().as_secs_f64();
+        self.tick_at(shared, chain, now);
+    }
+
+    /// One evaluation at time `now` (seconds). Cheap when it is not yet time.
+    fn tick_at(&mut self, shared: &Shared, chain: &mut Chain, now: f64) {
+        self.collect(chain);
+        if now - self.last_update < GOVERNOR_TICK_S {
+            return;
+        }
+        self.last_update = now;
+        self.ticks = self.ticks.wrapping_add(1);
+        if self.ticks % 2 == 0 {
+            self.sys_cpu = self.fake_cpu.unwrap_or_else(|| self.cpu.poll());
+        } else if let Some(c) = self.fake_cpu {
+            self.sys_cpu = c;
+        }
+
+        // The user may have changed the selection or the protection toggle.
+        let mode = decode_mode(shared.mode_code.load(Relaxed));
+        let protect = shared.protect.load(Relaxed);
+        if let Some(sw) = self.ctrl.set_mode(now, to_mode(mode), protect) {
+            self.request(sw.to, sw.emergency, chain);
+        }
+
+        let slow = shared.dsp_slow_frames.load(Relaxed);
+        let overruns = shared.raw.dropped.load(Relaxed) + shared.ring.stats().0;
+        let dropped = shared.raw.dropped.load(Relaxed);
+        if dropped != self.last_raw_dropped {
+            self.last_raw_dropped = dropped;
+            shared.ring.note_jitter();
+        }
+        let (slow_2s, over_3s) = self.pressure.update(now, slow, overruns);
+        let snap = Snapshot {
+            dsp_ema_us: shared.dsp_frame_us.load(Relaxed) as f32,
+            slow_frames_2s: slow_2s,
+            overruns_3s: over_3s,
+            sys_cpu: self.sys_cpu,
+            acoustic: chain.acoustic(),
+        };
+        if let Some(sw) = self.ctrl.update(now, &snap) {
+            log::info!("engine {} -> {} ({:?}; cpu {:.0}%, room {}, dsp {} us)", chain.engine().label(), sw.to.label(), sw.why, snap.sys_cpu * 100.0, snap.acoustic.label(), snap.dsp_ema_us);
+            // The events the old engine caused must not count against the new one.
+            self.pressure.reset(now, slow, overruns);
+            self.request(sw.to, sw.emergency, chain);
+        }
+        self.ensure_prep(chain);
+
+        shared.sys_cpu_bits.store(self.sys_cpu.to_bits(), Relaxed);
+        shared.acoustic.store(chain.acoustic().to_u8(), Relaxed);
+        shared.ambient_db_bits.store(chain.ambient_db().to_bits(), Relaxed);
+        shared.active_engine.store(chain.engine().to_u8(), Relaxed);
+        shared.cpu_limited.store(self.ctrl.cpu_limited(), Relaxed);
+    }
+
+    /// Records the engine to move to; an urgent request also drops a slower one still waiting.
+    fn request(&mut self, to: Engine, emergency: bool, chain: &mut Chain) {
+        self.want = Some((to, emergency));
+        if emergency {
+            chain.cancel_incoming();
+        }
+        self.ensure_prep(chain);
+    }
+
+    /// Starts the worker that builds the wanted engine (at most one at a time).
+    fn ensure_prep(&mut self, chain: &mut Chain) {
+        let Some((engine, _)) = self.want else { return };
+        if engine == chain.engine() && !chain.has_incoming() {
+            self.want = None;
+            return;
+        }
+        if self.inflight {
+            return;
+        }
+        let tx = self.tx.clone();
+        let spawned = thread::Builder::new().name("sordino-prep".into()).spawn(move || {
+            let _ = tx.send((engine, dsp::prepare_denoiser(engine)));
+        });
+        match spawned {
+            Ok(_) => self.inflight = true,
+            Err(e) => {
+                log::warn!("could not start the engine worker: {e}");
+                self.ctrl.switch_failed(engine, chain.engine());
+                self.want = None;
+            }
+        }
+    }
+
+    /// Hands engines the worker has finished to the chain (non-blocking).
+    fn collect(&mut self, chain: &mut Chain) {
+        while let Ok((engine, result)) = self.rx.try_recv() {
+            self.inflight = false;
+            match result {
+                Ok(p) => match self.want {
+                    Some((want, emergency)) if want == engine => {
+                        chain.offer_engine(p, emergency);
+                        self.want = None;
+                    }
+                    _ => {} // superseded while it was being built
+                },
+                Err(e) => {
+                    log::warn!("could not load {}: {e}", engine.label());
+                    self.ctrl.switch_failed(engine, chain.engine());
+                    if self.want.is_some_and(|(w, _)| w == engine) {
+                        self.want = None;
+                    }
+                }
+            }
+            self.ensure_prep(chain);
+        }
+    }
+
+    /// Compiles the engines the governor may switch to later, on a low-priority thread, so the first
+    /// real switch is a few milliseconds instead of a model optimisation.
+    fn spawn_prewarm(&self, shared: &Arc<Shared>, current: Engine) {
+        let mode = decode_mode(shared.mode_code.load(Relaxed));
+        if matches!(mode, EngineMode::Fixed(_)) && !shared.protect.load(Relaxed) {
+            return;
+        }
+        let sh = shared.clone();
+        let others: Vec<Engine> = [Engine::DeepFilter3, Engine::Dpdfnet2, Engine::Dpdfnet8]
+            .into_iter()
+            .filter(|&e| e != current && e.is_available())
+            .filter(|&e| match mode {
+                EngineMode::Auto => true,
+                // A pinned engine only ever steps down (to_u8 increases with CPU cost).
+                EngineMode::Fixed(p) => e.to_u8() < p.to_u8(),
+            })
+            .collect();
+        if others.is_empty() {
+            return;
+        }
+        let _ = thread::Builder::new().name("sordino-prewarm".into()).spawn(move || {
+            lower_thread_priority();
+            // Let the stream settle first; this is not urgent.
+            for _ in 0..20 {
+                if sh.stop.load(Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            for e in others {
+                if sh.stop.load(Relaxed) {
+                    return;
+                }
+                let _ = dsp::prepare_denoiser(e);
+            }
+        });
+    }
+}
+
+fn to_mode(m: EngineMode) -> Mode {
+    match m {
+        EngineMode::Auto => Mode::Auto,
+        EngineMode::Fixed(e) => Mode::Pinned(e),
+    }
+}
+
+/// Background work (model compilation) must never compete with the audio threads or the game.
+fn lower_thread_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// The CPU load the governor starts from: a short sample (the first reading of a monitor has no
+/// baseline).
+fn measure_start_cpu() -> f32 {
+    let mut cpu = CpuMonitor::new();
+    thread::sleep(Duration::from_millis(120));
+    cpu.poll()
+}
+
+/// Builds the chain with the governor's starting engine. A model that fails to load is struck from
+/// the ladder and the next installed one tried, so RNNoise is only the last resort.
+fn build_chain(params: &Arc<Params>, gov: &mut Governor) -> Chain {
+    let mut chain = Chain::with_engine(params.clone(), 90.0, gov.start_engine());
+    for _ in 0..3 {
+        if !chain.degraded() {
+            break;
+        }
+        let failed = gov.ctrl.current();
+        gov.ctrl.switch_failed(failed, Engine::Rnnoise);
+        let next = gov.ctrl.replan();
+        if next == Engine::Rnnoise {
+            break;
+        }
+        chain = Chain::with_engine(params.clone(), 90.0, next);
+    }
+    if chain.engine() != gov.ctrl.current() {
+        let wanted = gov.ctrl.current();
+        gov.ctrl.switch_failed(wanted, chain.engine());
+    }
+    chain
+}
+
+/// Runs the denoising chain on queued microphone audio, one 10 ms frame at a time, and feeds the
+/// ring buffer after every frame.
+fn dsp_thread(shared: Arc<Shared>, params: Arc<Params>, mode: EngineMode, protect: bool, ready: mpsc::Sender<Result<(), String>>) {
     enable_ftz_daz();
     // Load the (slow) neural model first, at normal priority: elevating it (MMCSS) would let a
     // boot-time model load starve the audio threads of other apps (browser, games), which then
     // play scrambled audio.
-    let mut chain = Chain::with_engine(params, 90.0, engine);
+    let mut gov = Governor::new(mode, protect, measure_start_cpu(), &shared);
+    let mut chain = build_chain(&params, &mut gov);
     let _mmcss = ProAudioGuard::enter();
     shared.engine_degraded.store(chain.degraded(), Relaxed);
+    shared.active_engine.store(chain.engine().to_u8(), Relaxed);
     let _ = ready.send(Ok(()));
+    gov.spawn_prewarm(&shared, chain.engine());
 
-    let mut raw: Vec<f32> = Vec::with_capacity(16_384);
-    let mut processed: Vec<f32> = Vec::with_capacity(16_384);
+    let mut frame = [0.0f32; FRAME];
     while !shared.stop.load(Relaxed) {
-        raw.clear();
-        if !shared.raw.pop_all(&mut raw, Duration::from_millis(WAIT_MS as u64), &shared.stop) {
+        if !shared.raw.pop_frame(&mut frame, Duration::from_millis(WAIT_MS as u64), &shared.stop) {
+            gov.tick(&shared, &mut chain);
             continue;
         }
-        processed.clear();
         let t = Instant::now();
-        chain.process(&raw, &mut processed);
-        if !processed.is_empty() {
-            shared.publish(&processed, chain.degraded(), processed.len() / dsp::FRAME, t.elapsed());
-        }
+        chain.process_frame(&mut frame);
+        // Publish every frame as soon as it is done: the render thread never waits for a batch.
+        shared.publish(&frame, chain.degraded(), 1, t.elapsed());
+        gov.tick(&shared, &mut chain);
     }
 }
 
 /// Plays a prepared sample buffer through the DSP chain in real time (test/diagnostic source).
-fn file_source_thread(shared: Arc<Shared>, samples: Arc<Vec<f32>>, params: Arc<Params>, engine: dsp::Engine, ready: mpsc::Sender<Result<(), String>>) {
+fn file_source_thread(shared: Arc<Shared>, samples: Arc<Vec<f32>>, params: Arc<Params>, mode: EngineMode, protect: bool, ready: mpsc::Sender<Result<(), String>>) {
     enable_ftz_daz();
-    let mut chain = Chain::with_engine(params, 90.0, engine);
+    let mut gov = Governor::new(mode, protect, measure_start_cpu(), &shared);
+    let mut chain = build_chain(&params, &mut gov);
     let _mmcss = ProAudioGuard::enter(); // same scheduling as the real DSP thread
     shared.engine_degraded.store(chain.degraded(), Relaxed);
+    shared.active_engine.store(chain.engine().to_u8(), Relaxed);
     let _ = ready.send(Ok(()));
-    let mut out = Vec::new();
-    let chunk = dsp::FRAME;
-    let silence = vec![0.0f32; chunk];
+    gov.spawn_prewarm(&shared, chain.engine());
     let start = Instant::now();
     let mut pos = 0usize;
     while !shared.stop.load(Relaxed) {
@@ -713,20 +1111,17 @@ fn file_source_thread(shared: Arc<Shared>, samples: Arc<Vec<f32>>, params: Arc<P
         // Pace to real time, including the silence that keeps the stream alive after the file
         // ends (it must not run ahead of the clock or the ring buffer overflows).
         let due = (start.elapsed().as_secs_f64() * SAMPLE_RATE as f64) as usize;
-        while pos < due {
-            out.clear();
-            let t = Instant::now();
+        while pos + FRAME <= due {
+            let mut frame = [0.0f32; FRAME];
             if pos < samples.len() {
-                let end = (pos + chunk).min(samples.len());
-                chain.process(&samples[pos..end], &mut out);
-                pos = end;
-            } else {
-                chain.process(&silence, &mut out);
-                pos += chunk;
+                let end = (pos + FRAME).min(samples.len());
+                frame[..end - pos].copy_from_slice(&samples[pos..end]);
             }
-            if !out.is_empty() {
-                shared.publish(&out, chain.degraded(), out.len() / dsp::FRAME, t.elapsed());
-            }
+            let t = Instant::now();
+            chain.process_frame(&mut frame);
+            shared.publish(&frame, chain.degraded(), 1, t.elapsed());
+            gov.tick(&shared, &mut chain);
+            pos += FRAME;
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -759,20 +1154,96 @@ mod tests {
         assert!(out.iter().any(|s| s.abs() > 0.1), "live channel lost");
     }
 
+    /// Pops one frame without waiting.
+    fn pop(q: &RawQueue) -> Option<[f32; FRAME]> {
+        let stop = AtomicBool::new(false);
+        let mut f = [0.0f32; FRAME];
+        q.pop_frame(&mut f, Duration::from_millis(1), &stop).then_some(f)
+    }
+
     #[test]
-    fn raw_queue_drops_the_oldest_audio_when_dsp_falls_behind() {
+    fn raw_queue_caps_the_backlog_at_80_ms() {
+        let q = RawQueue::new(48_000);
+        assert_eq!(q.cap, 3_840, "80 ms at 48 kHz");
+        assert_eq!(q.cap % FRAME, 0);
+    }
+
+    #[test]
+    fn raw_queue_sheds_whole_frames_from_the_oldest_end() {
         let q = RawQueue::new(48_000);
         let cap = q.cap;
-        q.push(&(0..cap).map(|i| i as f32).collect::<Vec<_>>());
+        // Frame k is filled with the value k, so what survives is easy to read off.
+        let frames = |from: usize, n: usize| -> Vec<f32> { (from..from + n).flat_map(|k| vec![k as f32; FRAME]).collect() };
+        q.push(&frames(0, cap / FRAME));
         assert_eq!(q.dropped.load(Relaxed), 0);
-        q.push(&[-1.0; 100]); // 100 over the cap: the 100 oldest samples go
+        q.push(&frames(8, 1)); // one frame over the cap: exactly one whole frame goes
         assert_eq!(q.dropped.load(Relaxed), 1);
-        let stop = AtomicBool::new(false);
-        let mut out = Vec::new();
-        assert!(q.pop_all(&mut out, Duration::from_millis(1), &stop));
-        assert_eq!(out.len(), cap, "backlog must stay bounded");
-        assert_eq!(out[0], 100.0, "oldest audio should have been dropped");
-        assert_eq!(*out.last().unwrap(), -1.0, "newest audio must survive");
+        assert_eq!(q.dropped_frames.load(Relaxed), 1);
+        assert_eq!(q.len(), cap, "backlog must stay bounded");
+        let first = pop(&q).unwrap();
+        assert!(first.iter().all(|&s| s == 1.0), "the oldest frame (0) should have been dropped, got {}", first[0]);
+        let mut last = first;
+        while let Some(f) = pop(&q) {
+            // Every popped frame is a whole original frame: framing stays aligned.
+            assert!(f.iter().all(|&s| s == f[0]), "frame straddles two source frames");
+            last = f;
+        }
+        assert_eq!(last[0], 8.0, "newest audio must survive");
+    }
+
+    #[test]
+    fn raw_queue_keeps_alignment_when_input_is_not_frame_sized() {
+        let q = RawQueue::new(48_000);
+        // Capture delivers odd packet sizes (441 samples = 9.19 ms); a long stall piles up 10 packets.
+        let mut n = 0usize;
+        for _ in 0..10 {
+            q.push(&(0..441).map(|i| (n + i) as f32).collect::<Vec<_>>());
+            n += 441;
+        }
+        assert!(q.len() <= q.cap);
+        assert!(q.dropped.load(Relaxed) >= 1);
+        // The queue head sits on a frame boundary of the original stream: every sample value is its
+        // stream position, so the first popped frame must start at a multiple of FRAME.
+        let f = pop(&q).unwrap();
+        assert_eq!(f[0] as usize % FRAME, 0, "head not frame aligned: starts at {}", f[0]);
+        for w in f.windows(2) {
+            assert_eq!(w[1], w[0] + 1.0, "gap inside a frame");
+        }
+    }
+
+    #[test]
+    fn raw_queue_survives_a_burst_larger_than_the_cap() {
+        let q = RawQueue::new(48_000);
+        let burst: Vec<f32> = (0..48_000).map(|i| i as f32).collect(); // 1 s after a driver stall
+        q.push(&burst);
+        assert_eq!(q.len(), q.cap);
+        let f = pop(&q).unwrap();
+        assert_eq!(f[0] as usize % FRAME, 0);
+        // The newest audio is what is kept.
+        let mut last = f;
+        while let Some(f) = pop(&q) {
+            last = f;
+        }
+        assert_eq!(*last.last().unwrap(), 47_999.0);
+    }
+
+    #[test]
+    fn raw_queue_wraps_around_correctly() {
+        let q = RawQueue::new(48_000);
+        let mut next = 0.0f32;
+        let mut expect = 0.0f32;
+        for round in 0..200 {
+            let n = [300, 480, 777, 96][round % 4];
+            q.push(&(0..n).map(|i| next + i as f32).collect::<Vec<_>>());
+            next += n as f32;
+            while let Some(f) = pop(&q) {
+                for s in f {
+                    assert_eq!(s, expect);
+                    expect += 1.0;
+                }
+            }
+        }
+        assert_eq!(q.dropped.load(Relaxed), 0);
     }
 
     #[test]
@@ -781,20 +1252,20 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let (q2, stop2) = (q.clone(), stop.clone());
         let t = thread::spawn(move || {
-            let mut out = Vec::new();
-            let got = q2.pop_all(&mut out, Duration::from_secs(10), &stop2);
-            (got, out.len())
+            let mut f = [0.0f32; FRAME];
+            let got = q2.pop_frame(&mut f, Duration::from_secs(10), &stop2);
+            (got, f[0])
         });
         thread::sleep(Duration::from_millis(30));
-        q.push(&[0.5; 480]);
-        assert_eq!(t.join().unwrap(), (true, 480));
+        q.push(&[0.5; FRAME]);
+        assert_eq!(t.join().unwrap(), (true, 0.5));
 
         // Shutdown must not wait for the 10 s timeout.
         let (q2, stop2) = (q.clone(), stop.clone());
         let t = thread::spawn(move || {
-            let mut out = Vec::new();
+            let mut f = [0.0f32; FRAME];
             let start = Instant::now();
-            let got = q2.pop_all(&mut out, Duration::from_secs(10), &stop2);
+            let got = q2.pop_frame(&mut f, Duration::from_secs(10), &stop2);
             (got, start.elapsed())
         });
         thread::sleep(Duration::from_millis(30));
@@ -828,11 +1299,114 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_dsp_frame_widens_the_ring_cushion() {
+        let sh = Shared::new();
+        let before = sh.ring.target_ms();
+        sh.publish(&[0.1; 480], false, 1, Duration::from_micros(9_000));
+        let mut out = [0.0f32; 480];
+        sh.ring.read(&mut out); // the reader applies the report
+        assert!(sh.ring.target_ms() > before + 9.0, "cushion {} -> {}", before, sh.ring.target_ms());
+    }
+
+    #[test]
+    fn hardware_glitches_are_counted_apart_from_dsp_pressure() {
+        let sh = Shared::new();
+        sh.discontinuities.fetch_add(2, Relaxed);
+        sh.raw.dropped.fetch_add(5, Relaxed);
+        sh.dsp_slow_frames.fetch_add(7, Relaxed);
+        assert_eq!(sh.hardware_glitches(), 2);
+        assert_eq!(sh.dsp_glitches(), 5 + 7);
+    }
+
+    #[test]
+    fn mode_codes_round_trip() {
+        for m in [EngineMode::Auto, EngineMode::Fixed(Engine::Rnnoise), EngineMode::Fixed(Engine::DeepFilter3), EngineMode::Fixed(Engine::Dpdfnet2), EngineMode::Fixed(Engine::Dpdfnet8)] {
+            assert_eq!(decode_mode(encode_mode(m)), m);
+        }
+    }
+
+    #[test]
     fn set_error_keeps_the_first_error_and_stops_everything() {
         let sh = Shared::new();
         sh.set_error("first".into());
         sh.set_error("second".into());
         assert_eq!(sh.error.lock().unwrap().as_deref(), Some("first"));
         assert!(sh.stop.load(Relaxed));
+    }
+
+    // ---- governor glue: drives the real chain with a fake machine
+
+    fn governor_for_tests(sh: &Shared, mode: EngineMode, protect: bool, cpu: f32) -> Governor {
+        let mut g = Governor::new(mode, protect, cpu, sh);
+        g.fake_cpu = Some(cpu);
+        g
+    }
+
+    /// Runs `secs` of audio through a chain with a governor, advancing the governor's clock by the
+    /// audio time, and returns the engine in use at the end.
+    fn run_governed(g: &mut Governor, chain: &mut Chain, sh: &Shared, secs: f32, signal: impl Fn(usize) -> f32) {
+        let frames = (secs * 100.0) as usize;
+        for k in 0..frames {
+            let mut f = [0.0f32; FRAME];
+            for (i, s) in f.iter_mut().enumerate() {
+                *s = signal(k * FRAME + i);
+            }
+            chain.process_frame(&mut f);
+            sh.publish(&f, chain.degraded(), 1, Duration::from_micros(500));
+            g.tick_at(sh, chain, k as f64 * 0.01);
+            if g.inflight {
+                thread::sleep(Duration::from_millis(2)); // let the prep worker run
+            }
+        }
+    }
+
+    #[test]
+    fn governor_steps_down_on_a_busy_cpu_and_swaps_the_engine_for_real() {
+        if !(Engine::Dpdfnet2.is_available() && Engine::DeepFilter3.is_available()) {
+            return;
+        }
+        let sh = Shared::new();
+        let mut g = governor_for_tests(&sh, EngineMode::Auto, true, 0.3);
+        assert_eq!(g.start_engine(), Engine::Dpdfnet2);
+        let mut chain = Chain::with_engine(Params::new(true, true, true, false), 90.0, Engine::Dpdfnet2);
+        let mut rng = 0x1234_5678u32;
+        let noise = move |_: usize| -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            ((rng as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.01
+        };
+        let mut noise = noise;
+        // Calm machine: stays on DPDFNet-2.
+        let mut buf = Vec::new();
+        for i in 0..2000 {
+            buf.push(noise(i));
+        }
+        run_governed(&mut g, &mut chain, &sh, 5.0, |i| buf[i % buf.len()]);
+        assert_eq!(chain.engine(), Engine::Dpdfnet2);
+        // The CPU gets pinned (game): proactive step-down to DeepFilterNet3 within a few seconds.
+        g.fake_cpu = Some(0.96);
+        run_governed(&mut g, &mut chain, &sh, 12.0, |i| buf[i % buf.len()]);
+        assert_eq!(chain.engine(), Engine::DeepFilter3, "never stepped down");
+        assert!(sh.cpu_limited.load(Relaxed));
+        assert!(!chain.degraded());
+        assert_eq!(Engine::from_u8(sh.active_engine.load(Relaxed)), Engine::DeepFilter3);
+    }
+
+    #[test]
+    fn governor_never_blocks_the_dsp_thread_on_a_model_load() {
+        // Requesting a switch only spawns a worker; the frame loop keeps running at once.
+        if !(Engine::Dpdfnet2.is_available() && Engine::DeepFilter3.is_available()) {
+            return;
+        }
+        let sh = Shared::new();
+        let mut g = governor_for_tests(&sh, EngineMode::Fixed(Engine::Dpdfnet2), true, 0.3);
+        let mut chain = Chain::with_engine(Params::new(true, true, true, false), 90.0, Engine::Dpdfnet2);
+        g.tick_at(&sh, &mut chain, 0.3); // baseline of the pressure windows
+        sh.dsp_slow_frames.store(50, Relaxed); // instant overload
+        let t = Instant::now();
+        g.tick_at(&sh, &mut chain, 0.6);
+        assert!(t.elapsed() < Duration::from_millis(50), "tick blocked for {:?}", t.elapsed());
+        assert!(g.want.is_some() || g.inflight, "no switch was requested");
     }
 }

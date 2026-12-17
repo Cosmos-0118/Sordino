@@ -2116,6 +2116,7 @@ name = "sordino"
 version = "0.4.5"
 dependencies = [
  "anyhow",
+ "flate2",
  "hound",
  "log",
  "mimalloc",
@@ -2124,7 +2125,9 @@ dependencies = [
  "serde",
  "serde_json",
  "tao",
+ "tar",
  "tract-onnx",
+ "tract-pulse",
  "tray-icon",
  "wasapi",
  "windows",
@@ -2580,6 +2583,32 @@ dependencies = [
  "rand_distr",
  "rustfft",
  "tract-extra",
+ "tract-nnef",
+]
+
+[[package]]
+name = "tract-pulse"
+version = "0.23.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a64b688d671ab8eb96a395dbb1a2636e0cd154138a9486a126f8489b2d339599"
+dependencies = [
+ "downcast-rs",
+ "erased-serde",
+ "lazy_static",
+ "log",
+ "serde",
+ "tract-pulse-opl",
+ "tract-transformers",
+]
+
+[[package]]
+name = "tract-pulse-opl"
+version = "0.23.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb3af1651cf5451d9e1798335732e16f376ceb94675a52b7715dfc203a8d432"
+dependencies = [
+ "downcast-rs",
+ "lazy_static",
  "tract-nnef",
 ]
 

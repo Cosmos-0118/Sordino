@@ -16,8 +16,11 @@ pub struct Settings {
     pub highpass: bool,
     pub limiter: bool,
     pub agc: bool,
-    /// Denoiser: "dpdfnet8" (best, default), "dpdfnet2" (lighter) or "rnnoise" (minimal).
+    /// Denoiser: "auto" (default: smart CPU and room-noise adaptation), or one pinned engine:
+    /// "dpdfnet8" (maximum), "dpdfnet2" (balanced), "deepfilter3" (ultra-light) or "rnnoise" (minimal).
     pub engine: String,
+    /// Protect a pinned engine from CPU starvation by stepping it down (and back up when it is over).
+    pub adaptive_cpu: bool,
     pub use_as_default: bool,
     /// Default capture device before Sordino took over, so it can be restored.
     pub previous_default_input_id: String,
@@ -34,7 +37,8 @@ impl Default for Settings {
             highpass: true,
             limiter: true,
             agc: true,
-            engine: "dpdfnet8".into(),
+            engine: "auto".into(),
+            adaptive_cpu: true,
             use_as_default: true,
             previous_default_input_id: String::new(),
         }
@@ -64,6 +68,27 @@ impl Settings {
                 let _ = std::fs::rename(&tmp, path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_auto_with_cpu_protection() {
+        let s = Settings::default();
+        assert_eq!(s.engine, "auto");
+        assert!(s.adaptive_cpu);
+    }
+
+    #[test]
+    fn settings_saved_by_an_older_version_keep_their_engine_and_gain_the_new_defaults() {
+        let old = r#"{"enabled":true,"engine":"dpdfnet8","denoise":false}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.engine, "dpdfnet8", "a pinned engine must stay pinned");
+        assert!(!s.denoise);
+        assert!(s.adaptive_cpu, "new field takes its default");
     }
 }
 

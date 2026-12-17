@@ -50,7 +50,7 @@ impl Size {
 /// Folders searched for model files, in order: `SORDINO_MODELS_DIR`, `models` next to the exe,
 /// `%LOCALAPPDATA%\Sordino\models` (where the installer puts them) and, for development builds,
 /// the repository's `windows/models`.
-fn model_dirs() -> Vec<std::path::PathBuf> {
+pub(crate) fn model_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     if let Some(d) = std::env::var_os("SORDINO_MODELS_DIR") {
         dirs.push(d.into());
@@ -119,9 +119,17 @@ const IDLE_HOPS: u32 = 50;
 /// done once per model size and process: restarts (device changes, retries after boot) reuse it
 /// instead of burning CPU each time, which starves other apps' audio threads.
 fn cached_plan(size: Size) -> Result<(Arc<Plan>, Vec<f32>)> {
-    static CACHE: std::sync::Mutex<Vec<(Size, Arc<Plan>, Vec<f32>)>> = std::sync::Mutex::new(Vec::new());
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, p, i)) = cache.iter().find(|(s, _, _)| *s == size) {
+    // One lock per size: compiling the heavy model takes a while and must not make a switch to the
+    // light one (already cached) wait.
+    type Slot = std::sync::Mutex<Option<(Arc<Plan>, Vec<f32>)>>;
+    static CACHE: [Slot; 2] = [std::sync::Mutex::new(None), std::sync::Mutex::new(None)];
+    let mut cache = CACHE[match size {
+        Size::Two => 0,
+        Size::Eight => 1,
+    }]
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+    if let Some((p, i)) = cache.as_ref() {
         return Ok((p.clone(), i.clone()));
     }
     let bytes = model_bytes(size)?;
@@ -158,7 +166,7 @@ fn cached_plan(size: Size) -> Result<(Arc<Plan>, Vec<f32>)> {
         }
     }
     let plan: Arc<Plan> = typed.into_runnable()?;
-    cache.push((size, plan.clone(), init_state.clone()));
+    *cache = Some((plan.clone(), init_state.clone()));
     Ok((plan, init_state))
 }
 
