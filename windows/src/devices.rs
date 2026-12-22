@@ -30,7 +30,7 @@ impl From<DirectionKind> for Direction {
 /// the only kind of device Sordino will ever play processed audio to.
 pub fn is_virtual_name(name: &str) -> bool {
     let n = name.to_lowercase();
-    ["cable input", "cable output", "vb-audio", "voicemeeter", "blackhole", "virtual cable", "virtual audio", "hi-fi cable", "vac "]
+    ["cable input", "cable output", "vb-audio", "voicemeeter", "virtual cable", "virtual audio", "hi-fi cable", "vac "]
         .iter()
         .any(|k| n.contains(k))
 }

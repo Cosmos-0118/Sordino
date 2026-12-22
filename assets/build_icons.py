@@ -1,4 +1,4 @@
-"""Rasterizes assets/logo.svg's geometry into PNG / ICO / ICNS (pure Python + numpy, no SVG lib).
+"""Rasterizes assets/logo.svg's geometry into PNG / ICO (pure Python + numpy, no SVG lib).
 Run: python assets/build_icons.py   (keep in sync with logo.svg if the design changes)"""
 import struct, zlib, os
 import numpy as np
@@ -12,11 +12,11 @@ DOTS = [(200, y) for y in (400, 463, 526, 589)] + [(296, y) for y in (330, 393, 
 def cov(d):  # signed distance (px) -> antialiased coverage
     return np.clip(0.5 - d, 0, 1)
 
-def render(size, inset=0.0):
-    """size px square; inset = fraction of the canvas left transparent on each side."""
-    s = size * (1 - 2 * inset) / 1024.0
-    off = size * inset
+def render(size):
+    """size px square."""
+    s = size / 1024.0
     ys, xs = np.mgrid[0:size, 0:size].astype(float) + 0.5
+    x, y = xs / s, ys / s                             # design coords (0..1024)
     x, y = (xs - off) / s, (ys - off) / s            # design coords (0..1024)
     aa = 1.0 / s                                      # one output pixel in design units
 
@@ -70,13 +70,6 @@ def main():
         ents += struct.pack("<BBBBHHII", n % 256, n % 256, 0, 0, 1, 32, len(p), off + len(blob))
         blob += p
     write("Sordino.ico", head + ents + blob)
-    # macOS .icns: standard ~10% transparent margin around the squircle
-    types = {"ic11": 32, "ic12": 64, "ic07": 128, "ic13": 256, "ic08": 256, "ic14": 512, "ic09": 512, "ic10": 1024}
-    body = b""
-    for t, n in types.items():
-        p = png_bytes(render(n, inset=0.0977))
-        body += t.encode() + struct.pack(">I", len(p) + 8) + p
-    write("Sordino.icns", b"icns" + struct.pack(">I", len(body) + 8) + body)
 
 if __name__ == "__main__":
     main()

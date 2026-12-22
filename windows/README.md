@@ -81,7 +81,7 @@ Settings are stored in `%APPDATA%\Sordino\settings.json`.
 ## Troubleshooting
 
 **The other person hears a whine or echo.** Acoustic feedback: check no app has its *speaker* set to
-*CABLE Input*, and prefer headphones. Unlike the Mac version, Sordino on Windows has no echo
+*CABLE Input*, and prefer headphones. Sordino has no echo
 cancellation, so use headphones if your speakers are loud. Sordino refuses to play to anything that
 isn't a virtual cable, so it can't send your voice to your real speakers by itself.
 

@@ -10,7 +10,7 @@
 //!   short-lived `sordino-prep` thread build it so this thread never blocks on a model load.
 //! * `sordino-render` pulls from the ring buffer into the virtual cable.
 //!
-//! Feedback guard (mirrors the macOS app): the output endpoint is resolved by its stable ID and must
+//! Feedback guard: the output endpoint is resolved by its stable ID and must
 //! be a virtual cable. If it can't be opened, or the mic is itself a virtual cable, nothing starts —
 //! processed audio is never sent to a real speaker, and the pipeline never falls back to the default
 //! playback device.

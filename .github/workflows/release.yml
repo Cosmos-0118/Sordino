@@ -1,7 +1,7 @@
 name: Release
 
-# Push a tag like v1.0.0 to build Sordino.app (macOS) and Sordino-windows.zip (Windows) and attach
-# them to a GitHub release. Voice models are not part of it: see models.yml (models-vN tags). install.sh / install.ps1 download these, so users need no compilers.
+# Push a tag like v1.0.0 to build Sordino-windows.zip and attach it to a GitHub release. Voice models
+# are not part of it: see models.yml (models-vN tags). install.ps1 downloads both, so users need no compilers.
 on:
   push:
     tags: ["v*"]
@@ -11,42 +11,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build universal app
-        working-directory: mac
-        run: UNIVERSAL=1 ./build.sh
-
-      - name: Package
-        run: |
-          cd mac/build
-          ditto -c -k --keepParent Sordino.app ../../Sordino.zip
-          cd ../..
-          shasum -a 256 Sordino.zip | tee Sordino.zip.sha256
-
-      # Hand-written notes live in .github/release-notes/<tag>.md (vx release notes --write); without
-      # one, fall back to GitHub's generated notes. Only this job sets the body, so it isn't duplicated.
-      - name: Release notes
-        id: notes
-        run: |
-          f=".github/release-notes/${GITHUB_REF_NAME}.md"
-          if [ -f "$f" ]; then echo "file=$f" >> "$GITHUB_OUTPUT"; fi
-
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            Sordino.zip
-            Sordino.zip.sha256
-          body_path: ${{ steps.notes.outputs.file }}
-          generate_release_notes: ${{ steps.notes.outputs.file == '' }}
-
   windows:
-    needs: build
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -68,6 +33,15 @@ jobs:
           $h = (Get-FileHash Sordino-windows.zip -Algorithm SHA256).Hash.ToLower()
           "$h  Sordino-windows.zip" | Tee-Object Sordino-windows.zip.sha256
 
+      # Hand-written notes live in .github/release-notes/<tag>.md (vx release notes --write); without
+      # one, fall back to GitHub's generated notes.
+      - name: Release notes
+        id: notes
+        shell: bash
+        run: |
+          f=".github/release-notes/${GITHUB_REF_NAME}.md"
+          if [ -f "$f" ]; then echo "file=$f" >> "$GITHUB_OUTPUT"; fi
+
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
@@ -75,4 +49,6 @@ jobs:
           files: |
             Sordino-windows.zip
             Sordino-windows.zip.sha256
+          body_path: ${{ steps.notes.outputs.file }}
+          generate_release_notes: ${{ steps.notes.outputs.file == '' }}
 
