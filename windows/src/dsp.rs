@@ -25,6 +25,10 @@ pub const MIN_HP_HZ: f32 = 10.0;
 pub const MAX_HP_HZ: f32 = SAMPLE_RATE as f32 / 2.0 - 100.0;
 pub const FRAME: usize = DenoiseState::FRAME_SIZE; // 480 samples = 10 ms
 
+/// In loud noise the networks remove consonants along with the noise, so this share of what they
+/// removed is put back, only above [`CLARITY_HZ`]: fans and rumble sit below it.
+const CLARITY_MIX: f32 = 0.3;
+const CLARITY_HZ: f32 = 2500.0;
 /// Largest end-to-end lag of any engine, in frames: the length of the look-back buffers that keep
 /// the leveler's inverse gain and the whisper-rescue dry signal time-aligned with whichever engine
 /// is running (each engine reads the entry that is exactly its own latency old).
@@ -942,6 +946,8 @@ pub struct Chain {
     params: Arc<Params>,
     hp: Biquad,
     presence: Biquad,
+    /// 4th-order high-pass on what the denoiser removed, before part of it is mixed back.
+    clarity_hp: [Biquad; 2],
     pre: PreLeveler,
     /// HPF'd input of the last [`MAX_LATENCY`] frames, oldest first: the dry signal an engine of
     /// latency `L` reads is `L` frames old (index `MAX_LATENCY - L`), time-aligned with what it is
@@ -992,6 +998,7 @@ impl Chain {
             params,
             hp: Biquad::highpass(hp_hz),
             presence: Biquad::peaking_eq(3000.0, 0.9, 3.0),
+            clarity_hp: [(); 2].map(|_| Biquad::highpass(CLARITY_HZ)),
             pre: PreLeveler::new(),
             dry_hist: std::iter::repeat_n([0.0; FRAME], MAX_LATENCY).collect(),
             dn,
@@ -1272,6 +1279,18 @@ impl Chain {
         } else {
             run_features.unwrap_or_else(|| self.dn.analyze(&wet))
         };
+        // Clarity floor: put back the upper part of what the denoiser removed (consonants). Done only
+        // after the speech detector has listened, so the gate still closes to silence in pauses.
+        if run_dn && use_pre {
+            let dry = self.dry_hist[MAX_LATENCY - self.latency.min(MAX_LATENCY)];
+            for i in 0..FRAME {
+                let mut lost = dry[i] - wet[i];
+                for bq in &mut self.clarity_hp {
+                    lost = bq.run(lost);
+                }
+                wet[i] += CLARITY_MIX * lost;
+            }
+        }
         self.dry_hist.pop_front();
         self.dry_hist.push_back(*f);
 
